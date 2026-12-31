@@ -133,7 +133,7 @@ function createOptimizationData(eventKeys) {
 // Web Workerで最適化を実行
 // --------------------------------------------------
 
-function runOptimizationInWorker(options) {
+function runOptimizationInWorker(options, onProgress = null) {
   return new Promise((resolve, reject) => {
     // ES Modules形式のWorkerを作成する
     const worker = new Worker(
@@ -182,6 +182,14 @@ function runOptimizationInWorker(options) {
     worker.addEventListener("message", (event) => {
       const response = event.data;
 
+      if (response?.type === "progress") {
+        // 探索中の状態数上限使用率を画面に表示する。
+        if (typeof onProgress === "function") {
+          onProgress(response.progress);
+        }
+        return;
+      }
+
       if (response?.type === "result") {
         finish(resolve, response.result);
       } else if (response?.type === "error") {
@@ -220,6 +228,7 @@ function runOptimizationInWorker(options) {
     }
   });
 }
+
 
 // --------------------------------------------------
 // セル位置を識別するキーを作成
@@ -344,7 +353,7 @@ gachaList.addEventListener("click", (event) => {
 async function loadGameData() {
   try {
     // ガチャデータを読み込む
-    const response = await fetch(`${import.meta.env.BASE_URL}data/gacha-jp.json`);
+    const response = await fetch("/data/gacha-jp.json");
 
     if (!response.ok) {
       throw new Error("ガチャデータを読み込めませんでした。");
@@ -353,7 +362,9 @@ async function loadGameData() {
     gameData = await response.json();
 
     // 限定キャラクターのデータを読み込む
-    const limitedResponse = await fetch(`${import.meta.env.BASE_URL}data/limited-cats-jp.json`);
+    const limitedResponse = await fetch(
+      "/data/limited-cats-jp.json"
+    );
 
     if (!limitedResponse.ok) {
       throw new Error(
@@ -1584,9 +1595,11 @@ async function optimizeRoute() {
     optimizeButton.disabled = true;
 
     optimizationMessage.textContent =
-      requiredRouteCells.size > 0
-        ? `必須通過セル${requiredRouteCells.size}個を通るルートを探索しています……`
-        : "最適ルートを計算しています……";
+      (requiredRouteCells.size > 0
+        ? `必須通過セル${requiredRouteCells.size}個を通るルートを探索しています……\n`
+        : "最適ルートを計算しています……\n") +
+      `状態数上限の使用率：0.0%（0 / ${maxStates.toLocaleString()} 状態）\n` +
+      "※100%は探索上限への到達を示し、最適解の確定を意味しません。";
 
     optimizationResults.replaceChildren();
 
@@ -1594,27 +1607,51 @@ async function optimizeRoute() {
     await new Promise(resolve => setTimeout(resolve, 0));
 
     // 最適化エンジンをWorkerで実行する
-    const result = await runOptimizationInWorker({
-      data: createOptimizationData(selectedEventKeys),
+const result = await runOptimizationInWorker({
+  data: createOptimizationData(selectedEventKeys),
 
-      seed: seed,
+  seed: seed,
 
-      startDate: startDate,
+  startDate: startDate,
 
-      endDate: endDate,
+  endDate: endDate,
 
-      eventKeys: selectedEventKeys,
+  eventKeys: selectedEventKeys,
 
-      resources: {
-        rareTickets: rareTickets,
-        catFood: catFood
-      },
+  resources: {
+    rareTickets: rareTickets,
+    catFood: catFood
+  },
 
-      maxStates: maxStates,
+  maxStates: maxStates,
 
-      // 選択された必須通過セルを最適化エンジンに渡す
-      requiredCells: [...requiredRouteCells]
-    });
+  // 選択された必須通過セルを最適化エンジンに渡す
+  requiredCells: [...requiredRouteCells]
+}, (progress) => {
+  // 進捗率は「探索状態数 ÷ 設定した状態数上限」で計算する。
+  // 100%は状態数上限に到達した意味であり、最適解の確定を意味しない。
+  const percentage = Math.min(
+    100,
+    (progress.statesVisited / progress.maxStates) * 100
+  );
+
+  // 上限に到達する前に、丸めによって100.0%と表示されないようにする。
+  const displayedPercentage = progress.stateLimitReached
+    ? "100.0"
+    : Math.min(99.9, Math.floor(percentage * 10) / 10).toFixed(1);
+
+  const progressText =
+    `状態数上限の使用率：${displayedPercentage}% ` +
+    `（${progress.statesVisited.toLocaleString()} / ` +
+    `${progress.maxStates.toLocaleString()} 状態）\n` +
+    "※100%は探索上限への到達を示し、最適解の確定を意味しません。";
+
+  optimizationMessage.textContent =
+    (requiredRouteCells.size > 0
+      ? `必須通過セル${requiredRouteCells.size}個を通るルートを探索しています……\n`
+      : "最適ルートを計算しています……\n") +
+    progressText;
+});
 
     // 最適化ルートに含まれるセルを灰色表示の対象にする
     applyOptimizationRouteHighlights(result);
