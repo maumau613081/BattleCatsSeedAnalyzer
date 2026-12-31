@@ -353,7 +353,7 @@ gachaList.addEventListener("click", (event) => {
 async function loadGameData() {
   try {
     // ガチャデータを読み込む
-    const response = await fetch("/data/gacha-jp.json");
+    const response = await fetch(`${dataBaseUrl}data/gacha-jp.json`);
 
     if (!response.ok) {
       throw new Error("ガチャデータを読み込めませんでした。");
@@ -363,7 +363,7 @@ async function loadGameData() {
 
     // 限定キャラクターのデータを読み込む
     const limitedResponse = await fetch(
-      "/data/limited-cats-jp.json"
+      `${dataBaseUrl}data/limited-cats-jp.json`
     );
 
     if (!limitedResponse.ok) {
