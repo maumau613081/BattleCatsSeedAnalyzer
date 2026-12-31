@@ -1,0 +1,408 @@
+/* すべての要素の幅と高さの計算方法を統一 */
+* {
+  box-sizing: border-box;
+}
+
+/* ページ全体 */
+body {
+  margin: 0;
+  background: #f3f5f9;
+  color: #253247;
+  font-family: "Yu Gothic", sans-serif;
+}
+
+/* ページ上部のヘッダー */
+.header {
+  background: #172b4d;
+  color: white;
+  padding: 20px 36px;
+  font-size: 12px;
+}
+
+/* メインコンテンツ */
+.container {
+  width: 96%;
+  margin: 32px auto;
+}
+
+/* 設定欄と解析結果欄 */
+.settings,
+.results {
+  background: white;
+  padding: 24px;
+  margin-bottom: 24px;
+  border-radius: 12px;
+  border: 1px solid #dfe4ec;
+}
+
+/* セクション見出し */
+h2 {
+  margin-top: 0;
+  font-size: 20px;
+}
+
+/* 入力項目の配置 */
+.input-area {
+  display: flex;
+  gap: 40px;
+}
+
+/* 入力項目 */
+.form-group {
+  flex: 1;
+  min-width: 0;
+}
+
+/* 入力項目のラベル */
+.form-group label {
+  display: block;
+  margin-bottom: 4px;
+  font-size: 16px;
+}
+
+/* 入力欄と選択欄 */
+input,
+select {
+  width: 100%;
+  height: 40px;
+  padding: 8px;
+  border: 1px solid #ccd3df;
+  border-radius: 4px;
+}
+
+/* 日付検索エリア */
+.date-search-area {
+  margin-top: 28px;
+  padding: 20px;
+  background: #f7f9fc;
+  border: 1px solid #dfe4ec;
+  border-radius: 8px;
+}
+
+/* 日付検索エリアの見出し */
+.date-search-area h3 {
+  margin-top: 0;
+  margin-bottom: 16px;
+  font-size: 17px;
+}
+
+/* 日付入力欄全体 */
+.date-input-wrapper {
+  display: flex;
+  align-items: center;
+  width: 100%;
+}
+
+/* 左側のカレンダーボタン */
+.calendar-button {
+  flex: 0 0 36px;
+  width: 36px;
+  height: 40px;
+  margin: 0;
+  padding: 0;
+  background: #e8eef8;
+  color: #253247;
+  border: 1px solid #ccd3df;
+  border-right: none;
+  border-radius: 4px 0 0 4px;
+  font-size: 16px;
+  cursor: pointer;
+}
+
+/* カレンダーボタンにマウスを乗せたとき */
+.calendar-button:hover {
+  background: #dce5f3;
+}
+
+/* カレンダー入力欄 */
+.date-input-wrapper input[type="date"] {
+  flex: 1;
+  width: calc(100% - 36px);
+  min-width: 0;
+  height: 40px;
+  padding: 8px 10px;
+  font-family: inherit;
+  direction: ltr;
+  text-align: left;
+  cursor: pointer;
+  border-radius: 0 4px 4px 0;
+}
+
+/* 標準カレンダーアイコンを非表示にする */
+.date-input-wrapper input[type="date"]::-webkit-calendar-picker-indicator {
+  display: none;
+}
+
+/* 日付検索エリアの入力項目 */
+.date-search-area .form-group {
+  margin-bottom: 16px;
+}
+
+/* 日付検索結果のメッセージ */
+#dateSearchMessage {
+  margin-top: 12px;
+  font-size: 14px;
+  color: #68758a;
+}
+
+/* 解析ボタン */
+button {
+  width: 80px;
+  margin-top: 20px;
+  height: 44px;
+  background: #d99b35;
+  color: white;
+  border: none;
+  border-radius: 6px;
+  font-size: 16px;
+  font-weight: bold;
+  cursor: pointer;
+}
+
+/* カレンダーボタンには共通ボタンの余白を適用しない */
+button.calendar-button {
+  width: 36px;
+  margin-top: 0;
+  height: 40px;
+}
+
+/* 解析ボタンにマウスを乗せたとき */
+button:not(.calendar-button):hover {
+  background: #c78a28;
+}
+
+/* ボタンが無効になっているとき */
+button:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+/* ガチャ選択欄の説明 */
+.input-help {
+  margin-top: 6px;
+  font-size: 12px;
+  color: #68758a;
+}
+
+/* 複数選択用のガチャ一覧 */
+select[multiple] {
+  height: 160px;
+}
+
+/* 複数のガチャ期間を横並びにする領域 */
+.gacha-list {
+  display: flex;
+  flex-direction: row;
+  gap: 25px;
+  align-items: flex-start;
+  width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding-bottom: 12px;
+}
+
+/* 更新日ごとの期間 */
+.gacha-period {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  flex: 0 0 auto;
+  width: fit-content;
+}
+
+/* 期間内のガチャカードを横並びにする領域 */
+.gacha-period-cards {
+  display: flex;
+  flex-direction: row;
+  gap: 15px;
+  align-items: stretch;
+  width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding-bottom: 12px;
+}
+
+/* ガチャカード */
+.gacha-card {
+  flex: 0 0 auto;
+  width: fit-content;
+  align-self: stretch;
+  border: 1px solid #dce2eb;
+  border-radius: 8px;
+  background: white;
+  overflow: hidden;
+}
+
+/* ガチャ名の見出し */
+.gacha-card h3 {
+  box-sizing: border-box;
+  width: 100%;
+  height: 66px;
+  min-height: 66px;
+  max-height: 66px;
+  margin: 0;
+  padding: 10px 12px;
+  background: #203b66;
+  color: white;
+  font-size: 14px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+}
+
+/* 通常ガチャ・確定ガチャの表 */
+.gacha-card .normal-table,
+.gacha-card .guaranteed-table {
+  width: max-content;
+  table-layout: fixed;
+}
+
+/* カード内の表 */
+.track-table {
+  width: auto;
+  border-collapse: separate;
+  border-spacing: 0;
+  table-layout: auto;
+}
+
+/* 表の見出しとセル */
+.track-table th,
+.track-table td {
+  box-sizing: border-box;
+  padding: 5px 3px;
+  border-bottom: 1px solid #e2e6ed;
+  font-size: 12px;
+  text-align: center;
+  white-space: nowrap;
+  height: 60px;
+  min-height: 60px;
+  max-height: 60px;
+  overflow: hidden;
+  vertical-align: middle;
+}
+
+/* 表の見出し */
+.track-table th {
+  height: 36px;
+  background: #e8eef8;
+  font-weight: bold;
+}
+
+/* 回数の列 */
+.track-table th:first-child,
+.track-table td:first-child {
+  width: 42px;
+  background: #f0f3f8;
+  font-weight: bold;
+}
+
+/* レア度別の背景色 */
+.rare {
+  background: darkkhaki;
+  font-weight: bold;
+}
+
+.super {
+  background: #e48510;
+  font-weight: bold;
+}
+
+.uber {
+  background: rgb(255, 46, 46);
+  font-weight: bold;
+}
+
+.legend {
+  background: rgb(220, 0, 220);
+  font-weight: bold;
+}
+
+/* 限定キャラクター名 */
+.limited {
+  color: #00cfff;
+}
+
+/* 特殊移動・確定時の移動先 */
+.move {
+  margin-top: 4px;
+  color: #2469D8;
+  font-weight: bold;
+  white-space: normal;
+  line-height: 1.2;
+  overflow: hidden;
+}
+
+
+/* -------------------------------------------------- */
+/* 最適化ルートで実際に引くセル */
+/* -------------------------------------------------- */
+
+/* 最適化ルートで実際に引くセルに灰色の網掛けを表示 */
+.track-table td.optimized-cell {
+  background-image: repeating-linear-gradient(
+    135deg,
+    transparent 0px,
+    transparent 4px,
+    rgba(80, 80, 80, 0.45) 4px,
+    rgba(80, 80, 80, 0.45) 6px
+  ) !important;
+
+  outline: 1px solid rgba(80, 80, 80, 0.6);
+  outline-offset: -1px;
+}
+
+
+/* -------------------------------------------------- */
+/* 画面幅が狭い場合 */
+/* -------------------------------------------------- */
+
+@media (max-width: 600px) {
+
+  /* 入力項目を縦並びにする */
+  .input-area {
+    flex-direction: column;
+    gap: 16px;
+  }
+
+  /* ヘッダーの余白 */
+  .header {
+    padding: 16px;
+  }
+
+  /* ヘッダーのタイトル */
+  .header h1 {
+    font-size: 16px;
+  }
+
+  /* メインコンテンツの幅 */
+  .container {
+    width: 94%;
+  }
+
+  /* 設定欄と解析結果欄の余白 */
+  .settings,
+  .results {
+    padding: 16px;
+  }
+
+  /* 日付検索エリアの余白 */
+  .date-search-area {
+    padding: 14px;
+  }
+
+}
+
+/* 必須通過セルの太枠 */
+.required-route-cell {
+  position: relative;
+  box-shadow: inset 0 0 0 3px #000000;
+  cursor: pointer;
+}
+
+/* 必須通過セル以外もクリックできることを示す */
+td[data-route-key] {
+  cursor: pointer;
+}
