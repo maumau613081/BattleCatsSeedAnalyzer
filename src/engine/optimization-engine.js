@@ -16,6 +16,9 @@ const LOOKAHEAD_ROWS = 64;
 // 探索する状態数のデフォルト上限。
 const DEFAULT_MAX_STATES = 1_000_000;
 
+// 探索状態数の進捗を通知する間隔。
+const PROGRESS_INTERVAL_STATES = 10_000;
+
 // 遷移キャッシュはFIFO方式で上限を設け、巨大な探索でメモリが
 // 無制限に増えることを防ぐ。キャッシュ削除は再計算を増やすだけで、
 // 探索結果や最適性には影響しない。
@@ -1029,6 +1032,7 @@ export function optimizeGachaRoute({
   initialLastRollId = null,
   maxStates = DEFAULT_MAX_STATES,
   requiredCells = [],
+  onProgress = null,
 } = {}) {
   // ----------------------------------------------
   // 入力データの確認
@@ -1330,6 +1334,35 @@ export function optimizeGachaRoute({
   let statesVisited = 0;
   let statesPruned = 0;
 
+  // 1万状態ごと、または探索上限に到達した時点で進捗を通知する。
+  // 通知処理の失敗によって最適化そのものが止まらないようにする。
+  const reportProgress = () => {
+    if (typeof onProgress !== "function") {
+      return;
+    }
+
+    const reachedStateLimit = statesVisited >= stateLimit;
+
+    if (
+      statesVisited % PROGRESS_INTERVAL_STATES !== 0 &&
+      !reachedStateLimit
+    ) {
+      return;
+    }
+
+    try {
+      onProgress({
+        statesVisited,
+        statesPruned,
+        statesMemoized: memo.size,
+        maxStates: stateLimit,
+        stateLimitReached: reachedStateLimit,
+      });
+    } catch {
+      // 進捗表示側のエラーは探索結果に影響させない。
+    }
+  };
+
   // ----------------------------------------------
   // 抽選結果を取得
   // ----------------------------------------------
@@ -1554,6 +1587,7 @@ export function optimizeGachaRoute({
     }
 
     statesVisited += 1;
+    reportProgress();
 
     // --------------------------------------------
     // 現在の状態を暫定的な最良候補にする
