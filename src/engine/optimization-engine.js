@@ -16,6 +16,16 @@ const LOOKAHEAD_ROWS = 64;
 // 探索する状態数のデフォルト上限。
 const DEFAULT_MAX_STATES = 1_000_000;
 
+// 遷移キャッシュはFIFO方式で上限を設け、巨大な探索でメモリが
+// 無制限に増えることを防ぐ。キャッシュ削除は再計算を増やすだけで、
+// 探索結果や最適性には影響しない。
+const MAX_TRANSITION_CACHE_ENTRIES = 20_000;
+
+// メモ化結果とPareto候補の保存数にも上限を設ける。
+// 上限後はキャッシュを追加しないだけなので、正確性は変わらない。
+const MAX_MEMO_ENTRIES = 250_000;
+const MAX_DOMINANCE_ENTRIES = 100_000;
+
 // 必須セルの通過状況は数値またはBigIntのビットマスクで管理する。
 // Setの複製・ソート・文字列化を探索状態ごとに行わない。
 
@@ -718,6 +728,52 @@ function makeStateKey(state) {
   ].join(";");
 }
 
+
+// 同じ抽選位置・開催区間にある状態をまとめるキー。
+// 必須セルの通過状況・資源・獲得済みキャラクターはPareto比較する。
+function makeDominanceKey(state) {
+  return [
+    state.segmentIndex,
+    state.nextRaritySeed,
+    state.lastCat?.id ?? "-",
+    state.lastCat?.rarity ?? "-",
+    state.origin.sequence,
+    state.origin.track,
+  ].join(";");
+}
+
+function isRequiredMaskSuperset(maskA, maskB) {
+  // Aの方が多くの必須セルを既に通過している状態なら、
+  // Bで残っている条件を満たすルートはAでも必ず条件を満たす。
+  return (maskA & maskB) === maskB;
+}
+
+function isSuperset(setA, setB) {
+  if (setA.size < setB.size) return false;
+
+  for (const value of setB) {
+    if (!setA.has(value)) return false;
+  }
+
+  return true;
+}
+
+// AがB以上の資源・キャラクターを持ち、同じ将来状態にいるなら、
+// Bから可能な選択はAからも可能。さらに既存の優先順位もAが劣らない
+// 場合に限り、Bの探索を省略できる。
+function dominatesState(a, b) {
+  return (
+    a.rareTickets >= b.rareTickets &&
+    a.catFood >= b.catFood &&
+    isRequiredMaskSuperset(a.requiredMask, b.requiredMask) &&
+    isSuperset(a.legendIds, b.legendIds) &&
+    isSuperset(a.uberIds, b.uberIds) &&
+    a.catFoodSingles <= b.catFoodSingles &&
+    a.elevenDraws >= b.elevenDraws &&
+    a.routeLength <= b.routeLength
+  );
+}
+
 // --------------------------------------------------
 // 残り資源から抽選可能回数を計算
 // --------------------------------------------------
@@ -1266,6 +1322,11 @@ export function optimizeGachaRoute({
 
   const memo = new Map();
 
+  // 同じ将来状態に対する、完了済みの非劣状態だけを保持する。
+  // 未完了の探索結果を根拠に枝刈りすることはない。
+  const dominanceFrontiers = new Map();
+  let dominanceEntries = 0;
+
   let statesVisited = 0;
   let statesPruned = 0;
 
@@ -1301,6 +1362,12 @@ export function optimizeGachaRoute({
         state.origin,
         actionType
       );
+
+      // Mapは挿入順を保持するため、最も古い項目から削除できる。
+      if (transitionCache.size >= MAX_TRANSITION_CACHE_ENTRIES) {
+        const oldestKey = transitionCache.keys().next().value;
+        transitionCache.delete(oldestKey);
+      }
 
       transitionCache.set(key, result);
     }
@@ -1435,6 +1502,18 @@ export function optimizeGachaRoute({
     };
 
     // --------------------------------------------
+    // 完了済み状態による安全なPareto枝刈り
+    // --------------------------------------------
+
+    const dominanceKey = makeDominanceKey(state);
+    const frontier = dominanceFrontiers.get(dominanceKey);
+
+    if (frontier?.some((knownState) => dominatesState(knownState, state))) {
+      statesPruned += 1;
+      return terminal;
+    }
+
+    // --------------------------------------------
     // 到達不能な状態を早期に枝刈り
     // --------------------------------------------
 
@@ -1454,7 +1533,9 @@ export function optimizeGachaRoute({
     // この状態は追加の探索が必要ないため、
     // 探索上限に達していても完了扱いにできる。
     if (!segment) {
-      memo.set(key, cloneResult(terminal));
+      if (memo.size < MAX_MEMO_ENTRIES) {
+        memo.set(key, cloneResult(terminal));
+      }
 
       return terminal;
     }
@@ -1545,6 +1626,8 @@ export function optimizeGachaRoute({
 
         const nextState = {
           ...state,
+
+          routeLength: state.routeLength + 1,
 
           nextRaritySeed:
             transition.nextRaritySeed,
@@ -1641,6 +1724,8 @@ export function optimizeGachaRoute({
 
         const nextState = {
           ...state,
+
+          routeLength: state.routeLength + 1,
 
           nextRaritySeed:
             transition.nextRaritySeed,
@@ -1745,6 +1830,8 @@ export function optimizeGachaRoute({
         const nextState = {
           ...state,
 
+          routeLength: state.routeLength + 1,
+
           nextRaritySeed:
             transition.nextRaritySeed,
 
@@ -1825,7 +1912,38 @@ export function optimizeGachaRoute({
     // すべての分岐を調べ終わった場合だけ保存する。
     // 不完全な結果はメモ化しない。
     if (allBranchesComplete) {
-      memo.set(key, cloneResult(best));
+      if (memo.size < MAX_MEMO_ENTRIES) {
+        memo.set(key, cloneResult(best));
+      }
+
+      // 完全に探索できた状態だけをPareto候補として登録する。
+      // 既存候補を支配する場合は古い候補を取り除き、
+      // 非劣候補の集合を小さく保つ。
+      if (dominanceEntries < MAX_DOMINANCE_ENTRIES) {
+        const currentFrontier =
+          dominanceFrontiers.get(dominanceKey) ?? [];
+
+        const survivors = currentFrontier.filter(
+          (knownState) => !dominatesState(state, knownState)
+        );
+
+        dominanceEntries -=
+          currentFrontier.length - survivors.length;
+
+        survivors.push({
+          rareTickets: state.rareTickets,
+          catFood: state.catFood,
+          legendIds: new Set(state.legendIds),
+          uberIds: new Set(state.uberIds),
+          catFoodSingles: state.catFoodSingles,
+          elevenDraws: state.elevenDraws,
+          routeLength: state.routeLength,
+          requiredMask: state.requiredMask,
+        });
+
+        dominanceEntries += 1;
+        dominanceFrontiers.set(dominanceKey, survivors);
+      }
     }
 
     return best;
@@ -1854,6 +1972,8 @@ export function optimizeGachaRoute({
     catFoodSingles: 0,
 
     elevenDraws: 0,
+
+    routeLength: 0,
 
     legendIds: new Set(),
 
