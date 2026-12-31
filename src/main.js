@@ -1,9 +1,6 @@
 // シード解析エンジンを読み込む
 import { calculateTracks } from "./engine/seed-engine.js";
 
-// 最適化エンジンを読み込む
-import { optimizeGachaRoute } from "./engine/optimization-engine.js";
-
 // ガチャデータを保存する変数
 let gameData = null;
 
