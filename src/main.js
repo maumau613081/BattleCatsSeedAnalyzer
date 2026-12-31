@@ -1593,9 +1593,9 @@ async function optimizeRoute() {
     // ブラウザに計算中の表示を更新させる
     await new Promise(resolve => setTimeout(resolve, 0));
 
-    // 最適化エンジンを実行する
-    const result = optimizeGachaRoute({
-      data: gameData,
+    // 最適化エンジンをWorkerで実行する
+    const result = await runOptimizationInWorker({
+      data: createOptimizationData(selectedEventKeys),
 
       seed: seed,
 
