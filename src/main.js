@@ -352,14 +352,44 @@ gachaList.addEventListener("click", (event) => {
 
 async function loadGameData() {
   try {
+    // Viteの公開ベースURLを使って、ガチャデータの場所を組み立てる。
+    // GitHub Pagesのようにサイトがサブフォルダーで公開されていても、
+    // 正しい場所からJSONファイルを読み込める。
+    const dataBaseUrl = import.meta.env.BASE_URL;
+
     // ガチャデータを読み込む
-    const response = await fetch(`${dataBaseUrl}data/gacha-jp.json`);
+    const response = await fetch(
+      `${dataBaseUrl}data/gacha-jp.json`
+    );
 
     if (!response.ok) {
-      throw new Error("ガチャデータを読み込めませんでした。");
+      throw new Error(
+        `ガチャデータを読み込めませんでした（HTTP ${response.status}）。` 
+      );
     }
 
-    gameData = await response.json();
+    // JSON形式のデータを読み込む。
+    const loadedGameData = await response.json();
+
+    // JSONの中身がnull、または必要なデータを持たない場合はここで止める。
+    // これにより、後の処理で「nullのeventsを読み取る」エラーになるのを防ぐ。
+    if (
+      !loadedGameData ||
+      typeof loadedGameData !== "object" ||
+      !loadedGameData.events ||
+      typeof loadedGameData.events !== "object" ||
+      !loadedGameData.gacha ||
+      typeof loadedGameData.gacha !== "object" ||
+      !loadedGameData.cats ||
+      typeof loadedGameData.cats !== "object"
+    ) {
+      throw new Error(
+        "ガチャデータの内容が正しくありません。public/data/gacha-jp.jsonを確認してください。"
+      );
+    }
+
+    // 必要なデータがそろっていることを確認してから使用する。
+    gameData = loadedGameData;
 
     // 限定キャラクターのデータを読み込む
     const limitedResponse = await fetch(
