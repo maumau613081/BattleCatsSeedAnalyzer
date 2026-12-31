@@ -1505,7 +1505,7 @@ async function optimizeRoute() {
     if (
       seedText === "" ||
       !Number.isInteger(seed) ||
-      seed < 1 ||
+      seed < 0 ||
       seed > 0xffffffff
     ) {
       throw new Error(
