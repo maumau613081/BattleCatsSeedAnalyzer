@@ -52,6 +52,174 @@ optimizationMessage.insertAdjacentElement(
   optimizationResults
 );
 
+// --------------------------------------------------
+// 最適化を別スレッドで実行する準備
+// --------------------------------------------------
+
+// 現在実行中のWorkerを保存する
+let activeOptimizationWorker = null;
+
+// 実行中の最適化を中止する関数を保存する
+let cancelActiveOptimization = null;
+
+// 探索中止ボタンを作成する
+const cancelOptimizationButton = document.createElement("button");
+
+cancelOptimizationButton.type = "button";
+cancelOptimizationButton.textContent = "探索を中止";
+cancelOptimizationButton.hidden = true;
+cancelOptimizationButton.className = optimizeButton.className;
+cancelOptimizationButton.style.marginLeft = "8px";
+
+// 最適化ボタンの隣に中止ボタンを配置する
+optimizeButton.insertAdjacentElement(
+  "afterend",
+  cancelOptimizationButton
+);
+
+// 中止ボタンが押されたらWorkerを終了する
+cancelOptimizationButton.addEventListener("click", () => {
+  if (cancelActiveOptimization) {
+    cancelActiveOptimization();
+  }
+});
+
+
+// --------------------------------------------------
+// 選択されたガチャに必要なデータだけを取り出す
+// --------------------------------------------------
+
+function createOptimizationData(eventKeys) {
+  const events = {};
+  const gacha = {};
+  const cats = {};
+
+  for (const eventKey of eventKeys) {
+    const event = gameData.events?.[eventKey];
+
+    if (!event) {
+      continue;
+    }
+
+    events[eventKey] = event;
+
+    const poolKey = String(event.id);
+    const pool = gameData.gacha?.[poolKey];
+
+    if (!pool || !Array.isArray(pool.cats)) {
+      continue;
+    }
+
+    gacha[poolKey] = pool;
+
+    for (const catId of pool.cats) {
+      const cat = gameData.cats?.[String(catId)];
+
+      if (cat) {
+        cats[String(catId)] = cat;
+      }
+    }
+  }
+
+  return {
+    events,
+    gacha,
+    cats,
+  };
+}
+
+
+// --------------------------------------------------
+// Web Workerで最適化を実行
+// --------------------------------------------------
+
+function runOptimizationInWorker(options) {
+  return new Promise((resolve, reject) => {
+    // ES Modules形式のWorkerを作成する
+    const worker = new Worker(
+      new URL("./engine/optimization-worker.js", import.meta.url),
+      { type: "module" }
+    );
+
+    let finished = false;
+
+    // 成功・失敗・中止のいずれでも共通して後片付けを行う
+    function finish(callback, value) {
+      if (finished) {
+        return;
+      }
+
+      finished = true;
+
+      worker.terminate();
+
+      if (activeOptimizationWorker === worker) {
+        activeOptimizationWorker = null;
+      }
+
+      if (cancelActiveOptimization === cancelThisWorker) {
+        cancelActiveOptimization = null;
+      }
+
+      cancelOptimizationButton.hidden = true;
+
+      callback(value);
+    }
+
+    // このWorker専用の中止処理
+    const cancelThisWorker = () => {
+      finish(
+        reject,
+        new Error("最適化の探索を中止しました。")
+      );
+    };
+
+    activeOptimizationWorker = worker;
+    cancelActiveOptimization = cancelThisWorker;
+    cancelOptimizationButton.hidden = false;
+
+    // Workerから計算結果またはエラーを受け取る
+    worker.addEventListener("message", (event) => {
+      const response = event.data;
+
+      if (response?.type === "result") {
+        finish(resolve, response.result);
+      } else if (response?.type === "error") {
+        finish(
+          reject,
+          new Error(response.message ?? "最適化に失敗しました。")
+        );
+      }
+    });
+
+    // Worker自体で予期しないエラーが発生した場合
+    worker.addEventListener("error", (event) => {
+      event.preventDefault();
+
+      finish(
+        reject,
+        new Error(
+          event.message || "最適化Workerでエラーが発生しました。"
+        )
+      );
+    });
+
+    // Workerとのメッセージ受け渡しに失敗した場合
+    worker.addEventListener("messageerror", () => {
+      finish(
+        reject,
+        new Error("Workerとのデータ受け渡しに失敗しました。")
+      );
+    });
+
+    try {
+      // 選択ガチャに必要なデータと探索条件をWorkerへ送る
+      worker.postMessage(options);
+    } catch (error) {
+      finish(reject, error);
+    }
+  });
+}
 
 // --------------------------------------------------
 // セル位置を識別するキーを作成
