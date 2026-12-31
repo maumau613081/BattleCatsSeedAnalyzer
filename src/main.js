@@ -1553,7 +1553,7 @@ async function optimizeRoute() {
     const maxStates = Number(maxStatesInput.value);
 
     if (
-      !Number.isInteger(rareTickets) ||
+      !Number.isSafeInteger(rareTickets) ||
       rareTickets < 0
     ) {
       throw new Error(
@@ -1562,7 +1562,7 @@ async function optimizeRoute() {
     }
 
     if (
-      !Number.isInteger(catFood) ||
+      !Number.isSafeInteger(catFood) ||
       catFood < 0
     ) {
       throw new Error(
@@ -1573,7 +1573,7 @@ async function optimizeRoute() {
 
     // 探索状態数の上限を確認する
     if (
-      !Number.isInteger(maxStates) ||
+      !Number.isSafeInteger(maxStates) ||
       maxStates < 1
     ) {
       throw new Error(
