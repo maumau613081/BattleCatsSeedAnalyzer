@@ -11,7 +11,7 @@ function requiredMaskKey(mask) {
 }
 
 // 解析時に先の抽選結果を読み込む行数。
-const LOOKAHEAD_ROWS = 24;
+const LOOKAHEAD_ROWS = 64;
 
 // 探索する状態数のデフォルト上限。
 const DEFAULT_MAX_STATES = 1_000_000;
@@ -54,7 +54,7 @@ function assertSeed(seed) {
 function assertCount(value, name) {
   const number = Number(value ?? 0);
 
-  if (!Number.isInteger(number) || number < 0) {
+  if (!Number.isSafeInteger(number) || number < 0) {
     throw new Error(
       `${name} must be a non-negative integer.`
     );
@@ -323,6 +323,25 @@ function makeTimeline(
 // A・Bトラックの位置変換
 // --------------------------------------------------
 
+function getNodeExtraLabel(node) {
+  // 現行seed-engine.jsのextraLabelを基本として使う。
+  // 真偽値フラグだけが設定されている場合も表示ラベルへ反映する。
+  let label =
+    typeof node.extraLabel === "string"
+      ? node.extraLabel
+      : "";
+
+  if (node.isRerolled && !label.includes("R")) {
+    label += "R";
+  }
+
+  if (node.isGuaranteed && !label.includes("G")) {
+    label += "G";
+  }
+
+  return label;
+}
+
 function mapLocalPosition(node, origin) {
   const localSequence = node.sequence ?? 1;
   const localTrack = node.track ?? 0;
@@ -346,7 +365,7 @@ function mapLocalPosition(node, origin) {
       ? "A"
       : "B";
 
-  const suffix = node.extraLabel ?? "";
+  const suffix = getNodeExtraLabel(node);
 
   return {
     sequence: originalSequence,
@@ -401,11 +420,13 @@ function serializeDraw(node, origin, data) {
         : "B",
 
     isRerolled: Boolean(
-      node.extraLabel?.includes("R")
+      node.isRerolled ||
+      getNodeExtraLabel(node).includes("R")
     ),
 
     isGuaranteed: Boolean(
-      node.extraLabel?.includes("G")
+      node.isGuaranteed ||
+      getNodeExtraLabel(node).includes("G")
     ),
   };
 }
@@ -443,7 +464,13 @@ function buildTransition(
     }
   );
 
-  const firstBase = simulation.rows[0][0];
+  const firstBase = simulation?.rows?.[0]?.[0];
+
+  if (!firstBase) {
+    throw new Error(
+      `Seed simulation returned no first draw for ${eventKey}.`
+    );
+  }
 
   const firstActual =
     firstBase.rerolled ?? firstBase;
@@ -660,6 +687,9 @@ export function simulateGachaAction({
 // --------------------------------------------------
 
 function makeStateKey(state) {
+  // solve()がメモ化するのは「現在状態から先のルート（suffix）」だけ。
+  // 呼び出し元の過去ルートはsuffixの候補間で共通の加算項になるため、
+  // route.lengthを状態キーに含める必要はない。
   // キャラクターIDは結果の集合なので、順序を固定してキー化する。
   const legends = [...state.legendIds]
     .sort((a, b) => a - b)
@@ -703,9 +733,17 @@ function maxCatFoodPulls(catFood) {
     catFood / CAT_FOOD_STEP_UP_COST
   );
 
+  // ステップアップを5回増やすと、消費ネコカンは10,500。
+  // これは通常11連7回分と同額なので、
+  // 15連×5回 = 75回に対して11連×7回 = 77回となり、
+  // 5回増やした組み合わせの方が必ず2回少なくなる。
+  // したがって最大値はstepUps=0～4の範囲に必ず存在する。
+  // 所持ネコカンが非常に大きくても、最大5回の計算で済む。
+  const searchLimit = Math.min(maxStepUps, 4);
+
   for (
     let stepUps = 0;
-    stepUps <= maxStepUps;
+    stepUps <= searchLimit;
     stepUps += 1
   ) {
     const remaining =
@@ -1116,12 +1154,40 @@ export function optimizeGachaRoute({
     warnings
   );
 
-  if (segments.length === 0 || segments.every((segment) => segment.events.length === 0)) {
+  if (
+    segments.length === 0 ||
+    segments.every((segment) => segment.events.length === 0)
+  ) {
+    // 必須セルが指定されている場合、対象ガチャが一つもなければ
+    // 条件を満たすルートが存在しないことが確定する。
+    if (requiredCellInfo.length > 0) {
+      return {
+        status: "required-cells-unreachable",
+
+        message:
+          "指定期間内に利用できるガチャがないため、指定セルを通過できません。",
+
+        route: [],
+        groupedRoute: [],
+
+        statesVisited: 0,
+        statesPruned: 0,
+        statesMemoized: 0,
+        transitionsCached: 0,
+
+        requiredCellsCount: requiredCellInfo.length,
+
+        warnings: [...warnings],
+
+        optimalityGuaranteed: true,
+      };
+    }
+
     return {
       status: "no-events",
 
       message:
-        "指定期間内に、今回の予算で利用できるガチャがありません。",
+        "指定期間内に利用可能なガチャがありません。",
 
       route: [],
 
@@ -1305,16 +1371,13 @@ export function optimizeGachaRoute({
   // 一つでもあれば、この状態から先を探索する必要はない。
   const hasUnreachableRequiredCell = (state) => {
     for (const info of requiredCellInfo) {
+      // すでに通過した必須セルは確認しない。
       if (hasRequiredBit(state.requiredMask, info.bit)) {
         continue;
       }
 
-      // 抽選位置は後戻りしないため、現在位置より前のセルには戻れない。
-      if (state.origin.sequence > info.sequence) {
-        return true;
-      }
-
-      // 必須セルのガチャ開催期間がすでに終わっている。
+      // 必須セルのガチャ開催期間が終了した場合だけ、
+      // 到達不能と判断する。
       if (state.segmentIndex > info.lastSegmentIndex) {
         return true;
       }
@@ -1322,6 +1385,7 @@ export function optimizeGachaRoute({
 
     return false;
   };
+
 
   // ----------------------------------------------
   // 再帰的に最適ルートを探索
