@@ -13,6 +13,17 @@ let optimizedRouteCells = new Set();
 // 必ず通過するセルを保存するSet
 let requiredRouteCells = new Set();
 
+// 最適化条件に追加する未所持キャラクターのID
+let requiredCatIds = new Set();
+
+// 最後に計算した最適化結果と、そのときの条件
+let latestOptimizationResult = null;
+let latestOptimizationSettings = null;
+
+// 未所持キャラクター登録の保存キー
+const UNOWNED_CATS_STORAGE_KEY = "battleCatsAnalyzer.unownedCatIds.v1";
+const SAVED_CONDITIONS_STORAGE_KEY = "battleCatsAnalyzer.savedConditions.v1";
+
 
 // --------------------------------------------------
 // HTMLの各要素を取得
@@ -52,6 +63,112 @@ optimizationMessage.insertAdjacentElement(
   optimizationResults
 );
 
+
+// --------------------------------------------------
+// 追加機能の操作パネル（条件保存・未所持登録・出力）
+// --------------------------------------------------
+
+const featurePanel = document.createElement("section");
+featurePanel.id = "optimizationFeaturePanel";
+featurePanel.style.margin = "18px 0";
+featurePanel.style.padding = "14px";
+featurePanel.style.border = "1px solid #ccc";
+featurePanel.style.borderRadius = "10px";
+
+const featureTitle = document.createElement("h3");
+featureTitle.textContent = "便利機能";
+
+const unownedTitle = document.createElement("h4");
+unownedTitle.textContent = "未所持キャラクターの登録";
+
+const unownedDescription = document.createElement("p");
+unownedDescription.textContent =
+  "未所持の伝説レア・超激レアを登録できます。チェックを付けたキャラクターは、すべて獲得することが最適化の必須条件になります。";
+
+const unownedSelect = document.createElement("select");
+unownedSelect.id = "unownedCatSelect";
+unownedSelect.setAttribute("aria-label", "未所持キャラクター");
+unownedSelect.style.maxWidth = "100%";
+
+const addUnownedButton = document.createElement("button");
+addUnownedButton.type = "button";
+addUnownedButton.textContent = "未所持に登録";
+addUnownedButton.style.marginLeft = "8px";
+
+const unownedList = document.createElement("div");
+unownedList.id = "unownedCatList";
+unownedList.style.marginTop = "10px";
+
+const savedTitle = document.createElement("h4");
+savedTitle.textContent = "最適化条件の保存・読み込み";
+
+const savedNameInput = document.createElement("input");
+savedNameInput.type = "text";
+savedNameInput.placeholder = "保存する条件の名前";
+savedNameInput.maxLength = 80;
+savedNameInput.setAttribute("aria-label", "保存する条件の名前");
+
+const saveConditionButton = document.createElement("button");
+saveConditionButton.type = "button";
+saveConditionButton.textContent = "現在の条件を保存";
+saveConditionButton.style.marginLeft = "8px";
+
+const savedConditionsSelect = document.createElement("select");
+savedConditionsSelect.setAttribute("aria-label", "保存済み条件");
+savedConditionsSelect.style.display = "block";
+savedConditionsSelect.style.marginTop = "8px";
+savedConditionsSelect.style.maxWidth = "100%";
+
+const loadConditionButton = document.createElement("button");
+loadConditionButton.type = "button";
+loadConditionButton.textContent = "読み込む";
+loadConditionButton.style.marginTop = "8px";
+
+const deleteConditionButton = document.createElement("button");
+deleteConditionButton.type = "button";
+deleteConditionButton.textContent = "削除";
+deleteConditionButton.style.margin = "8px 0 0 8px";
+
+const exportConditionsButton = document.createElement("button");
+exportConditionsButton.type = "button";
+exportConditionsButton.textContent = "条件をJSON出力";
+exportConditionsButton.style.margin = "8px 0 0 8px";
+
+const importConditionsButton = document.createElement("button");
+importConditionsButton.type = "button";
+importConditionsButton.textContent = "JSONを読み込む";
+importConditionsButton.style.margin = "8px 0 0 8px";
+
+const importConditionsInput = document.createElement("input");
+importConditionsInput.type = "file";
+importConditionsInput.accept = "application/json,.json";
+importConditionsInput.hidden = true;
+
+const featureMessage = document.createElement("p");
+featureMessage.id = "optimizationFeatureMessage";
+featureMessage.setAttribute("aria-live", "polite");
+
+featurePanel.append(
+  featureTitle,
+  unownedTitle,
+  unownedDescription,
+  unownedSelect,
+  addUnownedButton,
+  unownedList,
+  savedTitle,
+  savedNameInput,
+  saveConditionButton,
+  savedConditionsSelect,
+  loadConditionButton,
+  deleteConditionButton,
+  exportConditionsButton,
+  importConditionsButton,
+  importConditionsInput,
+  featureMessage
+);
+
+optimizationResults.insertAdjacentElement("afterend", featurePanel);
+
 // --------------------------------------------------
 // 最適化を別スレッドで実行する準備
 // --------------------------------------------------
@@ -86,10 +203,216 @@ cancelOptimizationButton.addEventListener("click", () => {
 
 
 // --------------------------------------------------
+// 追加機能で使う共通処理
+// --------------------------------------------------
+
+function getCatName(cat) {
+  if (Array.isArray(cat?.name)) return String(cat.name[0] ?? "");
+  return String(cat?.name ?? "");
+}
+
+function getEligibleTargetCats() {
+  if (!gameData?.cats) return [];
+
+  return Object.entries(gameData.cats)
+    .map(([id, cat]) => ({ ...cat, id: String(id) }))
+    .filter(cat => Number(cat.rarity) === 4 || Number(cat.rarity) === 5)
+    .sort((a, b) => getCatName(a).localeCompare(getCatName(b), "ja"));
+}
+
+function readStoredUnownedIds() {
+  try {
+    const value = JSON.parse(localStorage.getItem(UNOWNED_CATS_STORAGE_KEY) ?? "[]");
+    return new Set(Array.isArray(value) ? value.map(String) : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function saveStoredUnownedIds() {
+  try {
+    localStorage.setItem(
+      UNOWNED_CATS_STORAGE_KEY,
+      JSON.stringify([...registeredUnownedCatIds])
+    );
+  } catch (error) {
+    featureMessage.textContent = `未所持キャラクターを保存できませんでした：${error.message}`;
+  }
+}
+
+const registeredUnownedCatIds = readStoredUnownedIds();
+
+function renderUnownedCatSelector() {
+  unownedSelect.replaceChildren();
+
+  const placeholder = document.createElement("option");
+  placeholder.value = "";
+  placeholder.textContent = "キャラクターを選択";
+  unownedSelect.appendChild(placeholder);
+
+  for (const cat of getEligibleTargetCats()) {
+    if (registeredUnownedCatIds.has(cat.id)) continue;
+
+    const option = document.createElement("option");
+    option.value = cat.id;
+    option.textContent = `${Number(cat.rarity) === 5 ? "伝説レア" : "超激レア"}：${getCatName(cat)}（ID：${cat.id}）`;
+    unownedSelect.appendChild(option);
+  }
+}
+
+function renderUnownedCatList() {
+  unownedList.replaceChildren();
+  const catsById = new Map(getEligibleTargetCats().map(cat => [cat.id, cat]));
+
+  if (registeredUnownedCatIds.size === 0) {
+    const empty = document.createElement("p");
+    empty.textContent = "未所持キャラクターはまだ登録されていません。";
+    unownedList.appendChild(empty);
+    return;
+  }
+
+  for (const id of [...registeredUnownedCatIds].sort((a, b) => Number(a) - Number(b))) {
+    const cat = catsById.get(id);
+    if (!cat) continue;
+
+    const row = document.createElement("div");
+    row.style.display = "flex";
+    row.style.flexWrap = "wrap";
+    row.style.alignItems = "center";
+    row.style.gap = "8px";
+    row.style.margin = "6px 0";
+
+    const conditionLabel = document.createElement("label");
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.checked = requiredCatIds.has(id);
+    checkbox.dataset.requiredCatId = id;
+    checkbox.addEventListener("change", () => {
+      if (checkbox.checked) requiredCatIds.add(id);
+      else requiredCatIds.delete(id);
+      featureMessage.textContent = checkbox.checked
+        ? `${getCatName(cat)}を最適化条件に追加しました。`
+        : `${getCatName(cat)}を最適化条件から外しました。`;
+    });
+
+    conditionLabel.append(checkbox, document.createTextNode(
+      ` 条件に追加：${Number(cat.rarity) === 5 ? "伝説レア" : "超激レア"} ${getCatName(cat)}`
+    ));
+
+    const removeButton = document.createElement("button");
+    removeButton.type = "button";
+    removeButton.textContent = "登録解除";
+    removeButton.addEventListener("click", () => {
+      registeredUnownedCatIds.delete(id);
+      requiredCatIds.delete(id);
+      saveStoredUnownedIds();
+      renderUnownedCatSelector();
+      renderUnownedCatList();
+    });
+
+    row.append(conditionLabel, removeButton);
+    unownedList.appendChild(row);
+  }
+}
+
+function getCurrentOptimizationSettings() {
+  const eventKeys = [...new Set([
+    ...Array.from(eventSelect.selectedOptions).map(option => option.value),
+    ...Array.from(dateEventList.selectedOptions).map(option => option.value),
+  ])].filter(Boolean);
+
+  return {
+    version: 1,
+    seed: seedInput.value,
+    startDate: searchStartDate.value,
+    endDate: searchEndDate.value,
+    eventKeys,
+    rareTickets: rareTicketsInput.value,
+    catFood: catFoodInput.value,
+    maxStates: maxStatesInput.value,
+    requiredCells: [...requiredRouteCells],
+    requiredCatIds: [...requiredCatIds],
+  };
+}
+
+function readSavedConditions() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(SAVED_CONDITIONS_STORAGE_KEY) ?? "[]");
+    return Array.isArray(saved) ? saved.filter(item => item && typeof item.name === "string" && item.settings) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeSavedConditions(saved) {
+  localStorage.setItem(SAVED_CONDITIONS_STORAGE_KEY, JSON.stringify(saved));
+}
+
+function renderSavedConditions() {
+  savedConditionsSelect.replaceChildren();
+  const placeholder = document.createElement("option");
+  placeholder.value = "";
+  placeholder.textContent = "保存済みの条件を選択";
+  savedConditionsSelect.appendChild(placeholder);
+
+  for (const [index, item] of readSavedConditions().entries()) {
+    const option = document.createElement("option");
+    option.value = String(index);
+    option.textContent = item.name;
+    savedConditionsSelect.appendChild(option);
+  }
+}
+
+function downloadTextFile(filename, content, mimeType) {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+}
+
+function applyOptimizationSettings(settings) {
+  if (!settings || typeof settings !== "object") {
+    throw new Error("保存データの形式が正しくありません。");
+  }
+
+  seedInput.value = settings.seed ?? "";
+  searchStartDate.value = settings.startDate ?? "";
+  searchEndDate.value = settings.endDate ?? "";
+  rareTicketsInput.value = settings.rareTickets ?? "0";
+  catFoodInput.value = settings.catFood ?? "0";
+  maxStatesInput.value = settings.maxStates ?? maxStatesInput.value;
+
+  const selectedKeys = new Set((settings.eventKeys ?? []).map(String));
+  for (const option of eventSelect.options) option.selected = selectedKeys.has(option.value);
+  for (const option of dateEventList.options) option.selected = selectedKeys.has(option.value);
+
+  requiredRouteCells = new Set((settings.requiredCells ?? []).map(String));
+  requiredCatIds = new Set((settings.requiredCatIds ?? []).map(String));
+  const availableTargetIds = new Set(getEligibleTargetCats().map(cat => cat.id));
+  const invalidTargetIds = [...requiredCatIds].filter(id => !availableTargetIds.has(id));
+  if (invalidTargetIds.length > 0) {
+    throw new Error(`現在のキャラクターデータに存在しないIDが含まれています：${invalidTargetIds.join(", ")}`);
+  }
+  for (const id of requiredCatIds) registeredUnownedCatIds.add(id);
+  saveStoredUnownedIds();
+  renderUnownedCatSelector();
+  renderUnownedCatList();
+
+  const cells = gachaList.querySelectorAll("td[data-route-key]");
+  for (const cell of cells) updateRouteCellAppearance(cell);
+}
+
+
+// --------------------------------------------------
 // 選択されたガチャに必要なデータだけを取り出す
 // --------------------------------------------------
 
-function createOptimizationData(eventKeys) {
+function createOptimizationData(eventKeys, extraCatIds = []) {
   const events = {};
   const gacha = {};
   const cats = {};
@@ -119,6 +442,13 @@ function createOptimizationData(eventKeys) {
         cats[String(catId)] = cat;
       }
     }
+  }
+
+  // 必須獲得キャラクターは、選択ガチャの排出対象外でも
+  // エンジン側で「選択ガチャに含まれるか」を判定できるよう追加する。
+  for (const catId of extraCatIds) {
+    const cat = gameData.cats?.[String(catId)];
+    if (cat) cats[String(catId)] = cat;
   }
 
   return {
@@ -1264,6 +1594,13 @@ function renderOptimizationResults(result) {
   // 必須セルを通るルートが見つからなかった場合
   // ----------------------------------------------
 
+  if (result.status === "required-conditions-unreachable" || result.status === "required-characters-unreachable") {
+    const errorText = document.createElement("p");
+    errorText.textContent = result.message ?? "指定したキャラクターを獲得できるルートは見つかりませんでした。";
+    optimizationResults.appendChild(errorText);
+    return;
+  }
+
   if (result.status === "required-cells-unreachable") {
     const errorText = document.createElement("p");
 
@@ -1283,7 +1620,7 @@ function renderOptimizationResults(result) {
     const errorText = document.createElement("p");
 
     errorText.textContent =
-      "探索上限に達したため、指定したセルを通るルートが存在するか判定できませんでした。探索上限を増やして再実行してください。";
+      "探索上限に達したため、指定した必須条件を満たすルートが存在するか判定できませんでした。探索上限を増やして再実行してください。";
 
     optimizationResults.appendChild(errorText);
 
@@ -1524,6 +1861,37 @@ function renderOptimizationResults(result) {
 
     optimizationResults.appendChild(warningList);
   }
+
+  // ----------------------------------------------
+  // CSV・PDF・共有の出力ボタン
+  // ----------------------------------------------
+
+  const outputTitle = document.createElement("h4");
+  outputTitle.textContent = "結果の出力・共有";
+  optimizationResults.appendChild(outputTitle);
+
+  const outputButtons = document.createElement("div");
+  outputButtons.style.display = "flex";
+  outputButtons.style.flexWrap = "wrap";
+  outputButtons.style.gap = "8px";
+
+  const csvButton = document.createElement("button");
+  csvButton.type = "button";
+  csvButton.textContent = "CSVで保存";
+  csvButton.addEventListener("click", exportLatestResultCsv);
+
+  const pdfButton = document.createElement("button");
+  pdfButton.type = "button";
+  pdfButton.textContent = "PDFとして保存・印刷";
+  pdfButton.addEventListener("click", printLatestResult);
+
+  const shareButton = document.createElement("button");
+  shareButton.type = "button";
+  shareButton.textContent = "結果を共有";
+  shareButton.addEventListener("click", shareLatestResult);
+
+  outputButtons.append(csvButton, pdfButton, shareButton);
+  optimizationResults.appendChild(outputButtons);
 }
 
 
@@ -1570,6 +1938,7 @@ async function optimizeRoute() {
       );
     }
 
+    // 画面上で通常選択されているガチャを取得する。
     const selectedEventKeys = [
       ...new Set([
         ...Array.from(eventSelect.selectedOptions)
@@ -1580,9 +1949,54 @@ async function optimizeRoute() {
       ])
     ].filter(Boolean);
 
-    if (selectedEventKeys.length === 0) {
+    // 必須セルのキーは「ガチャキー|抽選番号|トラック|枠種別」。
+    // 必須セルのガチャは、画面上で未選択でも探索対象へ追加する。
+    const requiredEventKeys = [...new Set(
+      [...requiredRouteCells].map((key) => {
+        const separatorIndex = key.indexOf("|");
+
+        if (separatorIndex <= 0) {
+          throw new Error(
+            `必須通過セルのキーが不正です：${key}`
+          );
+        }
+
+        return key.slice(0, separatorIndex);
+      })
+    )];
+
+    // 必須セルが参照しているガチャがデータに存在するか確認する。
+    const missingRequiredEventKeys = requiredEventKeys.filter(
+      eventKey => !gameData.events?.[eventKey]
+    );
+
+    if (missingRequiredEventKeys.length > 0) {
       throw new Error(
-        "最適化するガチャを1つ以上選択してください。"
+        "必須セルに指定されたガチャのデータが見つかりません：" +
+        missingRequiredEventKeys.join("、")
+      );
+    }
+
+    // 通常選択したガチャと必須セルのガチャを統合する。
+    const selectedEventKeySet = new Set(selectedEventKeys);
+    const optimizationEventKeys = [...new Set([
+      ...selectedEventKeys,
+      ...requiredEventKeys,
+    ])];
+
+    // 自動追加されたガチャが分かるよう、画面にも名前を表示する。
+    const autoAddedEventNames = requiredEventKeys
+      .filter(eventKey => !selectedEventKeySet.has(eventKey))
+      .map(eventKey => gameData.events[eventKey].name ?? eventKey);
+
+    const autoAddedEventNotice = autoAddedEventNames.length > 0
+      ? `必須セルに指定された未選択ガチャを自動追加しました：${autoAddedEventNames.join("、")}\n`
+      : "";
+
+    // 通常選択も必須セル指定もない場合だけエラーにする。
+    if (optimizationEventKeys.length === 0) {
+      throw new Error(
+        "最適化するガチャを選択するか、必須通過セルを1つ以上指定してください。"
       );
     }
 
@@ -1625,6 +2039,7 @@ async function optimizeRoute() {
     optimizeButton.disabled = true;
 
     optimizationMessage.textContent =
+      autoAddedEventNotice +
       (requiredRouteCells.size > 0
         ? `必須通過セル${requiredRouteCells.size}個を通るルートを探索しています……\n`
         : "最適ルートを計算しています……\n") +
@@ -1638,7 +2053,7 @@ async function optimizeRoute() {
 
     // 最適化エンジンをWorkerで実行する
 const result = await runOptimizationInWorker({
-  data: createOptimizationData(selectedEventKeys),
+  data: createOptimizationData(optimizationEventKeys, [...requiredCatIds]),
 
   seed: seed,
 
@@ -1646,7 +2061,7 @@ const result = await runOptimizationInWorker({
 
   endDate: endDate,
 
-  eventKeys: selectedEventKeys,
+  eventKeys: optimizationEventKeys,
 
   resources: {
     rareTickets: rareTickets,
@@ -1655,8 +2070,9 @@ const result = await runOptimizationInWorker({
 
   maxStates: maxStates,
 
-  // 選択された必須通過セルを最適化エンジンに渡す
-  requiredCells: [...requiredRouteCells]
+  // 選択された必須通過セルと、獲得したいキャラクターを渡す。
+  requiredCells: [...requiredRouteCells],
+  requiredCatIds: [...requiredCatIds]
 }, (progress) => {
   // 進捗率は「探索状態数 ÷ 設定した状態数上限」で計算する。
   // 100%は状態数上限に到達した意味であり、最適解の確定を意味しない。
@@ -1677,11 +2093,16 @@ const result = await runOptimizationInWorker({
     "※100%は探索上限への到達を示し、最適解の確定を意味しません。";
 
   optimizationMessage.textContent =
+    autoAddedEventNotice +
     (requiredRouteCells.size > 0
       ? `必須通過セル${requiredRouteCells.size}個を通るルートを探索しています……\n`
       : "最適ルートを計算しています……\n") +
     progressText;
 });
+
+    // 出力機能で使うため、計算結果と条件を保存する。
+    latestOptimizationResult = result;
+    latestOptimizationSettings = getCurrentOptimizationSettings();
 
     // 最適化ルートに含まれるセルを灰色表示の対象にする
     applyOptimizationRouteHighlights(result);
@@ -1692,21 +2113,25 @@ const result = await runOptimizationInWorker({
     // 結果の状態に応じてメッセージを変更する
     if (result.status === "ok") {
       optimizationMessage.textContent =
-        requiredRouteCells.size > 0
+        autoAddedEventNotice +
+        (requiredRouteCells.size > 0
           ? `最適化が完了しました。指定した必須通過セル${requiredRouteCells.size}個をすべて通過します。`
-          : "最適ルートの計算が完了しました。";
+          : "最適ルートの計算が完了しました。");
 
     } else if (result.status === "required-cells-unreachable") {
       optimizationMessage.textContent =
+        autoAddedEventNotice +
         "指定したセルをすべて通るルートは見つかりませんでした。";
 
     } else if (result.status === "search-incomplete") {
       optimizationMessage.textContent =
+        autoAddedEventNotice +
         "探索上限に達したため、必須セルを通るルートが存在するか判定できませんでした。";
 
     } else {
       optimizationMessage.textContent =
-        result.message ?? "最適化を完了できませんでした。";
+        autoAddedEventNotice +
+        (result.message ?? "最適化を完了できませんでした。");
     }
 
   } catch (error) {
@@ -1721,6 +2146,212 @@ const result = await runOptimizationInWorker({
   }
 }
 
+
+// --------------------------------------------------
+// 最適化結果のCSV出力
+// --------------------------------------------------
+
+function exportLatestResultCsv() {
+  const result = latestOptimizationResult;
+  if (!result || result.status !== "ok") return;
+
+  const rows = [
+    ["項目", "内容"],
+    ["Seed", latestOptimizationSettings?.seed ?? ""],
+    ["獲得種類数", result.summary.distinctTotal],
+    ["伝説レア種類数", result.summary.distinctLegend],
+    ["超激レア種類数", result.summary.distinctUber],
+    ["使用抽選回数", result.summary.pullsUsed],
+    ["ネコカン単発回数", result.summary.catFoodSingles],
+    ["11連回数", result.summary.elevenDraws],
+    ["残りレアチケット", result.summary.remainingResources.rareTickets],
+    ["残りネコカン", result.summary.remainingResources.catFood],
+    [],
+    ["日付", "ガチャ", "操作", "抽選位置", "キャラクター", "レア度", "トラック", "確定枠"],
+  ];
+
+  for (const step of result.route ?? []) {
+    for (const draw of step.draws ?? []) {
+      rows.push([
+        step.date, step.eventName, step.actionLabel, draw.position,
+        draw.name, draw.rarityLabel, draw.track ?? "", draw.isGuaranteed ? "はい" : "いいえ",
+      ]);
+    }
+  }
+
+  const csv = "\uFEFF" + rows.map(row => row.map(value => {
+    const text = String(value ?? "");
+    return `"${text.replaceAll('"', '""')}"`;
+  }).join(",")).join("\r\n");
+
+  downloadTextFile("battle-cats-optimization-result.csv", csv, "text/csv;charset=utf-8");
+}
+
+// --------------------------------------------------
+// 最適化結果の印刷・PDF保存
+// --------------------------------------------------
+
+function printLatestResult() {
+  if (!latestOptimizationResult || latestOptimizationResult.status !== "ok") return;
+
+  const popup = window.open("", "_blank");
+  if (!popup) {
+    featureMessage.textContent = "印刷画面を開けませんでした。ブラウザのポップアップ許可を確認してください。";
+    return;
+  }
+
+  const content = optimizationResults.innerHTML;
+  popup.document.open();
+  popup.document.write(`<!doctype html><html lang="ja"><head><meta charset="utf-8"><title>にゃんこ大戦争 最適化結果</title><style>body{font-family:sans-serif;line-height:1.6;margin:28px;color:#222}button{display:none}h3,h4{margin-top:1.4em}li{margin:4px 0}@media print{body{margin:12mm}}</style></head><body><h1>にゃんこ大戦争 最適化結果</h1>${content}</body></html>`);
+  popup.document.close();
+  popup.focus();
+  // 一部ブラウザではloadイベントが先に発火するため、少し待って印刷する。
+  setTimeout(() => popup.print(), 300);
+}
+
+// --------------------------------------------------
+// 最適化結果の共有
+// --------------------------------------------------
+
+async function shareLatestResult() {
+  const result = latestOptimizationResult;
+  if (!result || result.status !== "ok") return;
+
+  const characters = [
+    ...result.summary.legendCharacters.map(cat => `伝説レア：${cat.name}`),
+    ...result.summary.uberCharacters.map(cat => `超激レア：${cat.name}`),
+  ];
+
+  const shareText = [
+    "にゃんこ大戦争 最適化結果",
+    `Seed：${latestOptimizationSettings?.seed ?? ""}`,
+    `獲得種類数：${result.summary.distinctTotal}種類（伝説レア${result.summary.distinctLegend}・超激レア${result.summary.distinctUber}）`,
+    `使用抽選回数：${result.summary.pullsUsed}回`,
+    `残りレアチケット：${result.summary.remainingResources.rareTickets}枚`,
+    `残りネコカン：${result.summary.remainingResources.catFood}個`,
+    "獲得予定キャラクター：",
+    ...characters,
+    "最適ルート：",
+    ...(result.route ?? []).map(step => `${step.date}／${step.eventName}／${step.actionLabel}`),
+  ].join("\n");
+
+  try {
+    if (navigator.share) {
+      await navigator.share({ title: "にゃんこ大戦争 最適化結果", text: shareText });
+    } else if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(shareText);
+      featureMessage.textContent = "共有用の結果をクリップボードにコピーしました。";
+    } else {
+      downloadTextFile("battle-cats-optimization-result.txt", shareText, "text/plain;charset=utf-8");
+    }
+  } catch (error) {
+    if (error.name !== "AbortError") {
+      featureMessage.textContent = `共有に失敗しました：${error.message}`;
+    }
+  }
+}
+
+// --------------------------------------------------
+// 追加機能のボタン処理
+// --------------------------------------------------
+
+addUnownedButton.addEventListener("click", () => {
+  const id = unownedSelect.value;
+  if (!id) {
+    featureMessage.textContent = "登録するキャラクターを選択してください。";
+    return;
+  }
+  registeredUnownedCatIds.add(String(id));
+  saveStoredUnownedIds();
+  renderUnownedCatSelector();
+  renderUnownedCatList();
+  featureMessage.textContent = "未所持キャラクターに登録しました。必要な場合は「条件に追加」にチェックしてください。";
+});
+
+saveConditionButton.addEventListener("click", () => {
+  const name = savedNameInput.value.trim();
+  if (!name) {
+    featureMessage.textContent = "保存する条件の名前を入力してください。";
+    return;
+  }
+  const saved = readSavedConditions();
+  saved.push({ name, savedAt: new Date().toISOString(), settings: getCurrentOptimizationSettings() });
+  try {
+    writeSavedConditions(saved);
+    renderSavedConditions();
+    savedNameInput.value = "";
+    featureMessage.textContent = `「${name}」を保存しました。`;
+  } catch (error) {
+    featureMessage.textContent = `条件を保存できませんでした：${error.message}`;
+  }
+});
+
+loadConditionButton.addEventListener("click", () => {
+  const index = Number(savedConditionsSelect.value);
+  const saved = readSavedConditions();
+  if (!savedConditionsSelect.value || !saved[index]) {
+    featureMessage.textContent = "読み込む条件を選択してください。";
+    return;
+  }
+  try {
+    applyOptimizationSettings(saved[index].settings);
+    featureMessage.textContent = `「${saved[index].name}」を読み込みました。`;
+  } catch (error) {
+    featureMessage.textContent = error.message;
+  }
+});
+
+deleteConditionButton.addEventListener("click", () => {
+  const index = Number(savedConditionsSelect.value);
+  const saved = readSavedConditions();
+  if (!savedConditionsSelect.value || !saved[index]) {
+    featureMessage.textContent = "削除する条件を選択してください。";
+    return;
+  }
+  const removed = saved.splice(index, 1)[0];
+  writeSavedConditions(saved);
+  renderSavedConditions();
+  featureMessage.textContent = `「${removed.name}」を削除しました。`;
+});
+
+exportConditionsButton.addEventListener("click", () => {
+  const payload = {
+    app: "BattleCatsSeedAnalyzer",
+    formatVersion: 1,
+    exportedAt: new Date().toISOString(),
+    conditions: readSavedConditions(),
+    registeredUnownedCatIds: [...registeredUnownedCatIds],
+  };
+  downloadTextFile("battle-cats-saved-conditions.json", JSON.stringify(payload, null, 2), "application/json;charset=utf-8");
+});
+
+importConditionsButton.addEventListener("click", () => importConditionsInput.click());
+
+importConditionsInput.addEventListener("change", async () => {
+  const file = importConditionsInput.files?.[0];
+  if (!file) return;
+  try {
+    const payload = JSON.parse(await file.text());
+    if (!payload || payload.app !== "BattleCatsSeedAnalyzer" || !Array.isArray(payload.conditions)) {
+      throw new Error("このサイトの条件ファイルではありません。");
+    }
+    const current = readSavedConditions();
+    const incoming = payload.conditions.filter(item => item && typeof item.name === "string" && item.settings);
+    writeSavedConditions([...current, ...incoming]);
+    for (const id of payload.registeredUnownedCatIds ?? []) {
+      registeredUnownedCatIds.add(String(id));
+    }
+    saveStoredUnownedIds();
+    renderSavedConditions();
+    renderUnownedCatSelector();
+    renderUnownedCatList();
+    featureMessage.textContent = `${incoming.length}件の条件を読み込みました。`;
+  } catch (error) {
+    featureMessage.textContent = `JSONを読み込めませんでした：${error.message}`;
+  } finally {
+    importConditionsInput.value = "";
+  }
+});
 
 // --------------------------------------------------
 // カレンダーボタン
