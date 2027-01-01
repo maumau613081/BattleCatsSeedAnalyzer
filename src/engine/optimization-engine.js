@@ -237,19 +237,26 @@ function makeTimeline(
     });
   }
 
-  // 1日を「切り替わり前」と「切り替わり後」の2区間に分ける。
-  //
-  // 例：旧ガチャの終了日と新ガチャの開始日が同じ場合
-  //   前半：旧ガチャを引ける。新ガチャはまだ引けない。
-  //   後半：新ガチャを引ける。旧ガチャはもう引けない。
-  //
-  // これにより、同じ日付であっても
-  // 「新ガチャ → 終了済みの旧ガチャ」という逆順を防ぐ。
-  // 開催期間をまたいで継続しているガチャは前半・後半の両方で選べる。
-  const dailySegments = [];
-  let currentDate = startDate;
+  // イベントの開始日・終了日だけを境界として扱う。
+  // 境界のない日では「前半」は前日の「後半」と同じ集合になり、
+  // 「後半」も翌日の「前半」と同じ集合になるため、毎日生成する必要はない。
+  // これにより、開催期間が長くても日数に比例した区間を作らずに済む。
+  const boundaryDates = new Set([startDate, endDate]);
 
-  while (currentDate <= endDate) {
+  for (const candidate of candidates) {
+    if (candidate.start >= startDate && candidate.start <= endDate) {
+      boundaryDates.add(candidate.start);
+    }
+
+    if (candidate.end >= startDate && candidate.end <= endDate) {
+      boundaryDates.add(candidate.end);
+    }
+  }
+
+  const orderedBoundaryDates = [...boundaryDates].sort();
+  const rawSegments = [];
+
+  for (const currentDate of orderedBoundaryDates) {
     const eventsBeforeChange = candidates
       .filter((candidate) => {
         const isSingleDayEvent =
@@ -264,9 +271,7 @@ function makeTimeline(
           isSingleDayEvent
         );
       })
-      .sort((a, b) => {
-        return a.eventKey.localeCompare(b.eventKey);
-      });
+      .sort((a, b) => a.eventKey.localeCompare(b.eventKey));
 
     const eventsAfterChange = candidates
       .filter((candidate) => {
@@ -282,31 +287,47 @@ function makeTimeline(
           isSingleDayEvent
         );
       })
-      .sort((a, b) => {
-        return a.eventKey.localeCompare(b.eventKey);
-      });
+      .sort((a, b) => a.eventKey.localeCompare(b.eventKey));
 
-    // 同じ日付の前半を先に追加する。
-    dailySegments.push({
+    rawSegments.push({
       startDate: currentDate,
       endDate: currentDate,
       phase: "before-change",
       events: eventsBeforeChange,
     });
 
-    // 続いて同じ日付の後半を追加する。
-    dailySegments.push({
+    rawSegments.push({
       startDate: currentDate,
       endDate: currentDate,
       phase: "after-change",
       events: eventsAfterChange,
     });
+  }
 
-    currentDate = dateAfter(currentDate);
+  // 隣り合う区間で利用可能なガチャ集合が完全に同じなら統合する。
+  // 同じ集合の期間内では日ごとの行動制限がないため、操作を最初の日に
+  // まとめても、抽選順・利用可能ガチャ・必須セル到達性は変わらない。
+  const timeline = [];
+
+  for (const segment of rawSegments) {
+    const previous = timeline[timeline.length - 1];
+    const sameEventSet =
+      previous &&
+      previous.events.length === segment.events.length &&
+      previous.events.every((event, index) => {
+        return event.eventKey === segment.events[index].eventKey;
+      });
+
+    if (sameEventSet) {
+      previous.endDate = segment.endDate;
+      previous.phase = segment.phase;
+    } else {
+      timeline.push({ ...segment });
+    }
   }
 
   // 開催ガチャが1件もない区間は空配列として返す。
-  const firstActiveIndex = dailySegments.findIndex(
+  const firstActiveIndex = timeline.findIndex(
     (segment) => segment.events.length > 0
   );
 
@@ -314,22 +335,18 @@ function makeTimeline(
     return [];
   }
 
-  let lastActiveIndex = dailySegments.length - 1;
+  let lastActiveIndex = timeline.length - 1;
 
   while (
     lastActiveIndex >= firstActiveIndex &&
-    dailySegments[lastActiveIndex].events.length === 0
+    timeline[lastActiveIndex].events.length === 0
   ) {
     lastActiveIndex -= 1;
   }
 
-  // 開催ガチャがない区間も途中では残す。
-  // solve()はsegmentIndexを前にしか進めないため、
-  // 日付・切り替わり順序が逆転しない。
-  return dailySegments.slice(
-    firstActiveIndex,
-    lastActiveIndex + 1
-  );
+  // ガチャのない期間も途中には1区間として残す。
+  // 空期間を飛ばすのではなく、待機操作でその先へ進められるようにする。
+  return timeline.slice(firstActiveIndex, lastActiveIndex + 1);
 }
 
 // --------------------------------------------------
@@ -700,18 +717,8 @@ export function simulateGachaAction({
 // --------------------------------------------------
 
 function makeStateKey(state) {
-  // solve()がメモ化するのは「現在状態から先のルート（suffix）」だけ。
-  // 呼び出し元の過去ルートはsuffixの候補間で共通の加算項になるため、
-  // route.lengthを状態キーに含める必要はない。
-  // キャラクターIDは結果の集合なので、順序を固定してキー化する。
-  const legends = [...state.legendIds]
-    .sort((a, b) => a - b)
-    .join(",");
-
-  const ubers = [...state.uberIds]
-    .sort((a, b) => a - b)
-    .join(",");
-
+  // Legend / Uberの獲得集合はBigIntビットセットで保持する。
+  // Setの複製・ソートを避け、キー生成を定数に近い処理へ置き換える。
   return [
     state.segmentIndex,
     state.nextRaritySeed,
@@ -721,16 +728,13 @@ function makeStateKey(state) {
     state.origin.track,
     state.rareTickets,
     state.catFood,
-    state.catFoodSingles,
-    state.elevenDraws,
-    legends,
-    ubers,
-
-    // 通過状況を短い数値文字列にして状態キーへ含める。
+    // 累積タイブレーク値は未来の操作可能性を変えない。
+    // solve()が返すのはsuffixの結果なので、同じ将来状態なら共有できる。
+    state.legendMask.toString(36),
+    state.uberMask.toString(36),
     requiredMaskKey(state.requiredMask),
   ].join(";");
 }
-
 
 // 同じ抽選位置・開催区間にある状態をまとめるキー。
 // 必須セルの通過状況・資源・獲得済みキャラクターはPareto比較する。
@@ -751,30 +755,67 @@ function isRequiredMaskSuperset(maskA, maskB) {
   return (maskA & maskB) === maskB;
 }
 
-function isSuperset(setA, setB) {
-  if (setA.size < setB.size) return false;
+function isBitmaskSuperset(maskA, maskB) {
+  return (maskA & maskB) === maskB;
+}
 
-  for (const value of setB) {
-    if (!setA.has(value)) return false;
+const POPCOUNT_16 = new Uint8Array(1 << 16);
+
+for (let value = 1; value < POPCOUNT_16.length; value += 1) {
+  POPCOUNT_16[value] =
+    POPCOUNT_16[value >>> 1] + (value & 1);
+}
+
+function countSetBits(mask) {
+  let value = mask;
+  let count = 0;
+
+  // 1ビットずつ消す方式より、16ビット単位の参照回数を減らす。
+  while (value !== 0n) {
+    count += POPCOUNT_16[Number(value & 0xFFFFn)];
+    value >>= 16n;
   }
 
-  return true;
+  return count;
 }
 
 // AがB以上の資源・キャラクターを持ち、同じ将来状態にいるなら、
 // Bから可能な選択はAからも可能。さらに既存の優先順位もAが劣らない
 // 場合に限り、Bの探索を省略できる。
 function dominatesState(a, b) {
-  return (
-    a.rareTickets >= b.rareTickets &&
-    a.catFood >= b.catFood &&
-    isRequiredMaskSuperset(a.requiredMask, b.requiredMask) &&
-    isSuperset(a.legendIds, b.legendIds) &&
-    isSuperset(a.uberIds, b.uberIds) &&
-    a.catFoodSingles <= b.catFoodSingles &&
-    a.elevenDraws >= b.elevenDraws &&
-    a.routeLength <= b.routeLength
-  );
+  // まず数値比較だけで多くの候補を除外し、BigInt演算を後回しにする。
+  if (
+    a.rareTickets < b.rareTickets ||
+    a.catFood < b.catFood ||
+    a.catFoodSingles > b.catFoodSingles ||
+    a.elevenDraws < b.elevenDraws ||
+    a.routeLength > b.routeLength ||
+    a.legendCount < b.legendCount ||
+    a.uberCount < b.uberCount
+  ) {
+    return false;
+  }
+
+  if (!isRequiredMaskSuperset(a.requiredMask, b.requiredMask)) {
+    return false;
+  }
+
+  // 同じ獲得集合なら包含判定を省略できる。
+  if (
+    a.legendMask !== b.legendMask &&
+    !isBitmaskSuperset(a.legendMask, b.legendMask)
+  ) {
+    return false;
+  }
+
+  if (
+    a.uberMask !== b.uberMask &&
+    !isBitmaskSuperset(a.uberMask, b.uberMask)
+  ) {
+    return false;
+  }
+
+  return true;
 }
 
 // --------------------------------------------------
@@ -845,12 +886,12 @@ function isBetter(candidate, current) {
   }
 
   const candidateTotal =
-    candidate.legendIds.size +
-    candidate.uberIds.size;
+    candidate.legendCount +
+    candidate.uberCount;
 
   const currentTotal =
-    current.legendIds.size +
-    current.uberIds.size;
+    current.legendCount +
+    current.uberCount;
 
   // 1. 伝説レアと超激レアの種類数が多い方。
   if (candidateTotal !== currentTotal) {
@@ -858,14 +899,8 @@ function isBetter(candidate, current) {
   }
 
   // 2. 同じ種類数なら伝説レアが多い方。
-  if (
-    candidate.legendIds.size !==
-    current.legendIds.size
-  ) {
-    return (
-      candidate.legendIds.size >
-      current.legendIds.size
-    );
+  if (candidate.legendCount !== current.legendCount) {
+    return candidate.legendCount > current.legendCount;
   }
 
   // 3. 同じならネコカン単発が少ない方。
@@ -902,10 +937,7 @@ function isBetter(candidate, current) {
   }
 
   // 6. 同じなら操作回数が少ない方。
-  return (
-    candidate.route.length <
-    current.route.length
-  );
+  return candidate.routeLength < current.routeLength;
 }
 
 // --------------------------------------------------
@@ -914,8 +946,10 @@ function isBetter(candidate, current) {
 
 function cloneResult(result, routePrefix = null) {
   return {
-    legendIds: new Set(result.legendIds),
-    uberIds: new Set(result.uberIds),
+    legendMask: result.legendMask,
+    uberMask: result.uberMask,
+    legendCount: result.legendCount,
+    uberCount: result.uberCount,
 
     remainingDrawBudget:
       result.remainingDrawBudget,
@@ -932,9 +966,14 @@ function cloneResult(result, routePrefix = null) {
     elevenDraws:
       result.elevenDraws ?? 0,
 
-    route: routePrefix
-      ? [routePrefix, ...result.route]
-      : [...result.route],
+    // ルート配列を毎回複製せず、永続リンクとして共有する。
+    // 各ノードは不変なので、メモ化結果間で共有しても安全。
+    routeNode: routePrefix
+      ? { step: routePrefix, next: result.routeNode ?? null }
+      : (result.routeNode ?? null),
+
+    routeLength:
+      (result.routeLength ?? 0) + (routePrefix ? 1 : 0),
 
     complete: result.complete ?? true,
     valid: result.valid ?? true,
@@ -1117,8 +1156,9 @@ export function optimizeGachaRoute({
     return mask.toString(36);
   };
 
-  // key -> bit。抽選結果から必須セルを高速に特定する。
-  const requiredBitByKey = new Map();
+  // eventKey -> (数値化した抽選位置 -> bit)。
+  // 各Drawごとに長い文字列を生成しないようにする。
+  const requiredBitsByEvent = new Map();
 
   // 各必須セルの位置・開催期間を事前解析する。
   const requiredCellInfo = requiredCellKeys.map((key, index) => {
@@ -1146,7 +1186,19 @@ export function optimizeGachaRoute({
     }
 
     const bit = makeRequiredBit(index);
-    requiredBitByKey.set(key, bit);
+    let eventBits = requiredBitsByEvent.get(eventKey);
+
+    if (!eventBits) {
+      eventBits = new Map();
+      requiredBitsByEvent.set(eventKey, eventBits);
+    }
+
+    const positionCode =
+      sequence * 4 +
+      (track === "B" ? 2 : 0) +
+      (type === "guaranteed" ? 1 : 0);
+
+    eventBits.set(positionCode, bit);
 
     return {
       key,
@@ -1198,6 +1250,77 @@ export function optimizeGachaRoute({
       id: Number(initialLastRollId),
       rarity: Number(info.rarity),
     };
+  }
+
+  // ----------------------------------------------
+  // 伝説レア・超激レアIDのビット位置を事前に割り当てる
+  // ----------------------------------------------
+
+  const legendIdSet = new Set();
+  const uberIdSet = new Set();
+  const legendIdsByBit = [];
+  const uberIdsByBit = [];
+  const legendBitById = new Map();
+  const uberBitById = new Map();
+
+  for (const [idText, info] of Object.entries(data.cats)) {
+    const id = Number(idText);
+
+    if (!Number.isSafeInteger(id) || id <= 0) {
+      continue;
+    }
+
+    const rarity = Number(info?.rarity);
+
+    if (rarity === RARITY.LEGEND_RARE) {
+      legendIdSet.add(id);
+    } else if (rarity === RARITY.UBER_RARE) {
+      uberIdSet.add(id);
+    }
+  }
+
+  // cats情報が欠けているIDでも、抽選結果側がLegend/Uberを返したときに
+  // 従来のSet方式と同じく種類数へ含められるよう、全poolの未知IDも登録する。
+  for (const pool of Object.values(data.gacha)) {
+    if (!Array.isArray(pool?.cats)) {
+      continue;
+    }
+
+    for (const poolId of pool.cats) {
+      const id = Number(poolId);
+
+      if (
+        !Number.isSafeInteger(id) ||
+        id <= 0 ||
+        data.cats[String(id)]
+      ) {
+        continue;
+      }
+
+      legendIdSet.add(id);
+      uberIdSet.add(id);
+    }
+  }
+
+  legendIdsByBit.push(...legendIdSet);
+  uberIdsByBit.push(...uberIdSet);
+
+  // ID順に並べてからビット番号を割り当て、結果表示も安定させる。
+  legendIdsByBit.sort((a, b) => a - b);
+  uberIdsByBit.sort((a, b) => a - b);
+
+  for (let index = 0; index < legendIdsByBit.length; index += 1) {
+    legendBitById.set(
+      legendIdsByBit[index],
+      1n << BigInt(index)
+    );
+  }
+
+  for (let index = 0; index < uberIdsByBit.length; index += 1) {
+    uberBitById.set(
+      uberIdsByBit[index],
+      1n << BigInt(index)
+    );
   }
 
   // ----------------------------------------------
@@ -1319,10 +1442,79 @@ export function optimizeGachaRoute({
   }
 
   // ----------------------------------------------
+  // 将来獲得し得るLegend/Uberの安全な上界を事前計算
+  // ----------------------------------------------
+
+  // 各区間に含まれる全ガチャpoolの対象キャラクターを集める。
+  // Seedによる実際の当選可否は絞り込まず、可能性を広く見積もることで
+  // 上界が実際の最大獲得数を下回らないようにする。
+  const eventPotentialMasks = new Map();
+
+  const getEventPotentialMasks = (candidate) => {
+    const cached = eventPotentialMasks.get(candidate.eventKey);
+
+    if (cached) {
+      return cached;
+    }
+
+    const pool = data.gacha[String(candidate.event.id)];
+    let legendMask = 0n;
+    let uberMask = 0n;
+
+    for (const poolId of pool?.cats ?? []) {
+      const id = Number(poolId);
+      const info = data.cats[String(id)];
+
+      if (!info) {
+        legendMask |= legendBitById.get(id) ?? 0n;
+        uberMask |= uberBitById.get(id) ?? 0n;
+        continue;
+      }
+
+      const rarity = Number(info.rarity);
+
+      if (rarity === RARITY.LEGEND_RARE) {
+        legendMask |= legendBitById.get(id) ?? 0n;
+      } else if (rarity === RARITY.UBER_RARE) {
+        uberMask |= uberBitById.get(id) ?? 0n;
+      }
+    }
+
+    const result = { legendMask, uberMask };
+    eventPotentialMasks.set(candidate.eventKey, result);
+    return result;
+  };
+
+  const futurePotentialMasks = Array(segments.length + 1);
+  futurePotentialMasks[segments.length] = {
+    legendMask: 0n,
+    uberMask: 0n,
+  };
+
+  for (let index = segments.length - 1; index >= 0; index -= 1) {
+    let legendMask = futurePotentialMasks[index + 1].legendMask;
+    let uberMask = futurePotentialMasks[index + 1].uberMask;
+
+    for (const candidate of segments[index].events) {
+      const potential = getEventPotentialMasks(candidate);
+      legendMask |= potential.legendMask;
+      uberMask |= potential.uberMask;
+    }
+
+    futurePotentialMasks[index] = {
+      legendMask,
+      uberMask,
+    };
+  }
+
+  // ----------------------------------------------
   // キャッシュ
   // ----------------------------------------------
 
+  // ローカル座標の遷移キャッシュ。originが異なる状態間でも抽選結果を共有する。
   const transitionCache = new Map();
+  let transitionCacheHits = 0;
+  let memoHits = 0;
 
   const memo = new Map();
 
@@ -1333,6 +1525,7 @@ export function optimizeGachaRoute({
 
   let statesVisited = 0;
   let statesPruned = 0;
+  let statesBoundPruned = 0;
 
   // 1万状態ごと、または探索上限に到達した時点で進捗を通知する。
   // 通知処理の失敗によって最適化そのものが止まらないようにする。
@@ -1354,7 +1547,11 @@ export function optimizeGachaRoute({
       onProgress({
         statesVisited,
         statesPruned,
+        statesBoundPruned,
         statesMemoized: memo.size,
+        memoHits,
+        transitionCacheHits,
+        timelineSegments: segments.length,
         maxStates: stateLimit,
         stateLimitReached: reachedStateLimit,
       });
@@ -1374,25 +1571,23 @@ export function optimizeGachaRoute({
   ) => {
     const key = [
       eventKey,
-
       state.nextRaritySeed,
-
       state.lastCat?.id ?? "-",
       state.lastCat?.rarity ?? "-",
-
-      state.origin.sequence,
-      state.origin.track,
-
       actionType,
     ].join("|");
 
-    if (!transitionCache.has(key)) {
-      const result = buildTransition(
+    let localTransition = transitionCache.get(key);
+
+    if (!localTransition) {
+      // 座標変換を除いたローカル結果をキャッシュする。
+      // originが異なる状態間でも同じ抽選シミュレーションを共有できる。
+      localTransition = buildTransition(
         data,
         eventKey,
         state.nextRaritySeed,
         state.lastCat,
-        state.origin,
+        { sequence: 1, track: 0 },
         actionType
       );
 
@@ -1402,10 +1597,29 @@ export function optimizeGachaRoute({
         transitionCache.delete(oldestKey);
       }
 
-      transitionCache.set(key, result);
+      transitionCache.set(key, localTransition);
+    } else {
+      transitionCacheHits += 1;
     }
 
-    return transitionCache.get(key);
+    // 抽選ノードはローカル座標のまま渡す。探索中に毎回15個程度の
+    // drawオブジェクトを座標変換・複製するのを避け、必要セル判定と
+    // 最終ルート出力のタイミングだけで絶対座標へ変換する。
+    const mappedNext = mapLocalPosition(
+      {
+        sequence: localTransition.nextOrigin.sequence,
+        track: localTransition.nextOrigin.track,
+      },
+      state.origin
+    );
+
+    return {
+      ...localTransition,
+      nextOrigin: {
+        sequence: mappedNext.sequence,
+        track: mappedNext.track,
+      },
+    };
   };
 
   // ----------------------------------------------
@@ -1414,24 +1628,37 @@ export function optimizeGachaRoute({
 
   const collectCharacters = (
     draws,
-    legendIds,
-    uberIds
+    legendMask,
+    uberMask,
+    legendCount,
+    uberCount
   ) => {
     for (const draw of draws) {
       if (draw.id <= 0) continue;
 
-      if (
-        draw.rarity === RARITY.LEGEND_RARE
-      ) {
-        legendIds.add(draw.id);
-      }
+      if (draw.rarity === RARITY.LEGEND_RARE) {
+        const bit = legendBitById.get(draw.id);
 
-      if (
-        draw.rarity === RARITY.UBER_RARE
-      ) {
-        uberIds.add(draw.id);
+        if (bit !== undefined && (legendMask & bit) === 0n) {
+          legendMask |= bit;
+          legendCount += 1;
+        }
+      } else if (draw.rarity === RARITY.UBER_RARE) {
+        const bit = uberBitById.get(draw.id);
+
+        if (bit !== undefined && (uberMask & bit) === 0n) {
+          uberMask |= bit;
+          uberCount += 1;
+        }
       }
     }
+
+    return {
+      legendMask,
+      uberMask,
+      legendCount,
+      uberCount,
+    };
   };
 
     // ----------------------------------------------
@@ -1441,23 +1668,30 @@ export function optimizeGachaRoute({
   const collectRequiredMask = (
     draws,
     eventKey,
-    currentMask
+    currentMask,
+    origin
   ) => {
     let nextMask = currentMask;
+    const eventBits = requiredBitsByEvent.get(eventKey);
+
+    if (!eventBits) {
+      return nextMask;
+    }
 
     for (const draw of draws) {
-      const type = draw.isGuaranteed
-        ? "guaranteed"
-        : "normal";
+      const mapped = mapLocalPosition(
+        {
+          sequence: draw.sequence,
+          track: draw.track === "B" ? 1 : 0,
+        },
+        origin
+      );
 
-      const key = [
-        eventKey,
-        draw.sequence,
-        draw.track,
-        type,
-      ].join("|");
-
-      const bit = requiredBitByKey.get(key);
+      const positionCode =
+        mapped.sequence * 4 +
+        (mapped.track === 1 ? 2 : 0) +
+        (draw.isGuaranteed ? 1 : 0);
+      const bit = eventBits.get(positionCode);
 
       if (bit !== undefined) {
         nextMask = addRequiredBit(nextMask, bit);
@@ -1487,6 +1721,54 @@ export function optimizeGachaRoute({
   };
 
 
+  // 現在のbestを超える可能性がない状態は、このsolve内の枝から省略できる。
+  // bestが有効な解である場合に限り、primary / legendの上界が厳密に劣る
+  // ときだけ枝刈りする。同点の場合は既存のタイブレークを調べるため探索する。
+  const canPotentiallyBeat = (state, best) => {
+    if (!best.valid) {
+      return true;
+    }
+
+    const potential =
+      futurePotentialMasks[state.segmentIndex] ??
+      futurePotentialMasks[segments.length];
+
+    const possibleNewLegends = countSetBits(
+      potential.legendMask & ~state.legendMask
+    );
+    const possibleNewUbers = countSetBits(
+      potential.uberMask & ~state.uberMask
+    );
+
+    const drawBudget = remainingDrawBudget(state);
+    const currentTotal = state.legendCount + state.uberCount;
+    const upperTotal =
+      currentTotal +
+      Math.min(
+        possibleNewLegends + possibleNewUbers,
+        drawBudget
+      );
+
+    const bestTotal = best.legendCount + best.uberCount;
+
+    if (upperTotal < bestTotal) {
+      return false;
+    }
+
+    if (upperTotal === bestTotal) {
+      const upperLegend =
+        state.legendCount +
+        Math.min(possibleNewLegends, drawBudget);
+
+      if (upperLegend < best.legendCount) {
+        return false;
+      }
+    }
+
+    return true;
+  };
+
+
   // ----------------------------------------------
   // 再帰的に最適ルートを探索
   // ----------------------------------------------
@@ -1499,6 +1781,7 @@ export function optimizeGachaRoute({
     // --------------------------------------------
 
     if (memo.has(key)) {
+      memoHits += 1;
       return cloneResult(memo.get(key));
     }
 
@@ -1507,9 +1790,10 @@ export function optimizeGachaRoute({
     // --------------------------------------------
 
     const terminal = {
-      legendIds: new Set(state.legendIds),
-
-      uberIds: new Set(state.uberIds),
+      legendMask: state.legendMask,
+      uberMask: state.uberMask,
+      legendCount: state.legendCount,
+      uberCount: state.uberCount,
 
       remainingDrawBudget:
         remainingDrawBudget(state),
@@ -1525,7 +1809,8 @@ export function optimizeGachaRoute({
 
       elevenDraws: 0,
 
-      route: [],
+      routeNode: null,
+      routeLength: 0,
 
       complete: true,
 
@@ -1606,19 +1891,24 @@ export function optimizeGachaRoute({
       state.segmentIndex + 1 <
       segments.length
     ) {
-      const waitResult = solve({
+      const waitState = {
         ...state,
+        segmentIndex: state.segmentIndex + 1,
+      };
 
-        segmentIndex:
-          state.segmentIndex + 1,
-      });
+      if (canPotentiallyBeat(waitState, best)) {
+        const waitResult = solve(waitState);
 
-      if (!waitResult.complete) {
-        allBranchesComplete = false;
-      }
+        if (!waitResult.complete) {
+          allBranchesComplete = false;
+        }
 
-      if (isBetter(waitResult, best)) {
-        best = cloneResult(waitResult);
+        if (isBetter(waitResult, best)) {
+          best = cloneResult(waitResult);
+        }
+      } else {
+        statesPruned += 1;
+        statesBoundPruned += 1;
       }
     }
 
@@ -1646,16 +1936,12 @@ export function optimizeGachaRoute({
           "single"
         );
 
-        const nextLegendIds =
-          new Set(state.legendIds);
-
-        const nextUberIds =
-          new Set(state.uberIds);
-
-        collectCharacters(
+        const collected = collectCharacters(
           transition.draws,
-          nextLegendIds,
-          nextUberIds
+          state.legendMask,
+          state.uberMask,
+          state.legendCount,
+          state.uberCount
         );
 
         const nextState = {
@@ -1675,58 +1961,64 @@ export function optimizeGachaRoute({
           rareTickets:
             state.rareTickets - 1,
 
-          legendIds: nextLegendIds,
-
-          uberIds: nextUberIds,
+          ...collected,
 
           requiredMask: collectRequiredMask(
             transition.draws,
             eventKey,
-            state.requiredMask
+            state.requiredMask,
+            state.origin
           ),
         };
 
-        const future = solve(nextState);
+        if (!canPotentiallyBeat(nextState, best)) {
+          statesPruned += 1;
+          statesBoundPruned += 1;
+        } else {
+          const future = solve(nextState);
 
-        if (!future.complete) {
-          allBranchesComplete = false;
-        }
+          if (!future.complete) {
+            allBranchesComplete = false;
+          }
 
-        const step = {
-          date: segment.startDate,
+          const step = {
+            date: segment.startDate,
 
-          eventKey,
+            eventKey,
 
-          eventName:
-            event.name ?? eventKey,
+            eventName:
+              event.name ?? eventKey,
 
-          action: "rare-ticket-single",
+            action: "rare-ticket-single",
 
-          actionLabel: "レアチケット単発",
+            actionLabel: "レアチケット単発",
 
-          pullCount: 1,
+            pullCount: 1,
 
-          draws: transition.draws,
-        };
+            // 出力時にローカル座標を絶対座標へ戻すため保存。
+            origin: state.origin,
+            draws: transition.draws,
+          };
 
-        const candidateResult = cloneResult(
-          {
-            ...future,
+          const candidateResult = cloneResult(
+            {
+              ...future,
 
-            pullsUsed:
-              future.pullsUsed + 1,
+              pullsUsed:
+                future.pullsUsed + 1,
 
-            catFoodSingles:
-              future.catFoodSingles,
+              catFoodSingles:
+                future.catFoodSingles,
 
-            elevenDraws:
-              future.elevenDraws,
-          },
-          step
-        );
+              elevenDraws:
+                future.elevenDraws,
+            },
+            step
+          );
 
-        if (isBetter(candidateResult, best)) {
-          best = candidateResult;
+          if (isBetter(candidateResult, best)) {
+            best = candidateResult;
+          }
         }
       }
 
@@ -1744,16 +2036,12 @@ export function optimizeGachaRoute({
           "eleven"
         );
 
-        const nextLegendIds =
-          new Set(state.legendIds);
-
-        const nextUberIds =
-          new Set(state.uberIds);
-
-        collectCharacters(
+        const collected = collectCharacters(
           transition.draws,
-          nextLegendIds,
-          nextUberIds
+          state.legendMask,
+          state.uberMask,
+          state.legendCount,
+          state.uberCount
         );
 
         const nextState = {
@@ -1777,61 +2065,66 @@ export function optimizeGachaRoute({
           elevenDraws:
             state.elevenDraws + 1,
 
-          legendIds: nextLegendIds,
-
-          uberIds: nextUberIds,
+          ...collected,
 
           requiredMask: collectRequiredMask(
             transition.draws,
             eventKey,
-            state.requiredMask
+            state.requiredMask,
+            state.origin
           ),
         };
 
-        const future = solve(nextState);
+        if (!canPotentiallyBeat(nextState, best)) {
+          statesPruned += 1;
+          statesBoundPruned += 1;
+        } else {
+          const future = solve(nextState);
 
-        if (!future.complete) {
-          allBranchesComplete = false;
-        }
+          if (!future.complete) {
+            allBranchesComplete = false;
+          }
 
-        const step = {
-          date: segment.startDate,
+          const step = {
+            date: segment.startDate,
 
-          eventKey,
+            eventKey,
 
-          eventName:
-            event.name ?? eventKey,
+            eventName:
+              event.name ?? eventKey,
 
-          action: "cat-food-11-draw",
+            action: "cat-food-11-draw",
 
-          actionLabel: event.guaranteed
-            ? "ネコカン11連（確定枠あり）"
-            : "ネコカン11連",
+            actionLabel: event.guaranteed
+              ? "ネコカン11連（確定枠あり）"
+              : "ネコカン11連",
 
-          pullCount: ELEVEN_PULL_COUNT,
+            pullCount: ELEVEN_PULL_COUNT,
 
-          draws: transition.draws,
-        };
+            origin: state.origin,
+            draws: transition.draws,
+          };
 
-        const candidateResult = cloneResult(
-          {
-            ...future,
+          const candidateResult = cloneResult(
+            {
+              ...future,
 
-            pullsUsed:
-              future.pullsUsed +
-              ELEVEN_PULL_COUNT,
+              pullsUsed:
+                future.pullsUsed +
+                ELEVEN_PULL_COUNT,
 
-            catFoodSingles:
-              future.catFoodSingles,
+              catFoodSingles:
+                future.catFoodSingles,
 
-            elevenDraws:
-              future.elevenDraws + 1,
-          },
-          step
-        );
+              elevenDraws:
+                future.elevenDraws + 1,
+            },
+            step
+          );
 
-        if (isBetter(candidateResult, best)) {
-          best = candidateResult;
+          if (isBetter(candidateResult, best)) {
+            best = candidateResult;
+          }
         }
       }
 
@@ -1849,16 +2142,12 @@ export function optimizeGachaRoute({
           "step-up"
         );
 
-        const nextLegendIds =
-          new Set(state.legendIds);
-
-        const nextUberIds =
-          new Set(state.uberIds);
-
-        collectCharacters(
+        const collected = collectCharacters(
           transition.draws,
-          nextLegendIds,
-          nextUberIds
+          state.legendMask,
+          state.uberMask,
+          state.legendCount,
+          state.uberCount
         );
 
         const nextState = {
@@ -1879,60 +2168,65 @@ export function optimizeGachaRoute({
             state.catFood -
             CAT_FOOD_STEP_UP_COST,
 
-          legendIds: nextLegendIds,
-
-          uberIds: nextUberIds,
+          ...collected,
 
           requiredMask: collectRequiredMask(
             transition.draws,
             eventKey,
-            state.requiredMask
+            state.requiredMask,
+            state.origin
           ),
         };
 
-        const future = solve(nextState);
+        if (!canPotentiallyBeat(nextState, best)) {
+          statesPruned += 1;
+          statesBoundPruned += 1;
+        } else {
+          const future = solve(nextState);
 
-        if (!future.complete) {
-          allBranchesComplete = false;
-        }
+          if (!future.complete) {
+            allBranchesComplete = false;
+          }
 
-        const step = {
-          date: segment.startDate,
+          const step = {
+            date: segment.startDate,
 
-          eventKey,
+            eventKey,
 
-          eventName:
-            event.name ?? eventKey,
+            eventName:
+              event.name ?? eventKey,
 
-          action: "step-up",
+            action: "step-up",
 
-          actionLabel:
-            "ステップアップ（3→5→7連）",
+            actionLabel:
+              "ステップアップ（3→5→7連）",
 
-          pullCount: STEP_UP_PULL_COUNT,
+            pullCount: STEP_UP_PULL_COUNT,
 
-          draws: transition.draws,
-        };
+            origin: state.origin,
+            draws: transition.draws,
+          };
 
-        const candidateResult = cloneResult(
-          {
-            ...future,
+          const candidateResult = cloneResult(
+            {
+              ...future,
 
-            pullsUsed:
-              future.pullsUsed +
-              STEP_UP_PULL_COUNT,
+              pullsUsed:
+                future.pullsUsed +
+                STEP_UP_PULL_COUNT,
 
-            catFoodSingles:
-              future.catFoodSingles,
+              catFoodSingles:
+                future.catFoodSingles,
 
-            elevenDraws:
-              future.elevenDraws,
-          },
-          step
-        );
+              elevenDraws:
+                future.elevenDraws,
+            },
+            step
+          );
 
-        if (isBetter(candidateResult, best)) {
-          best = candidateResult;
+          if (isBetter(candidateResult, best)) {
+            best = candidateResult;
+          }
         }
       }
     }
@@ -1967,8 +2261,10 @@ export function optimizeGachaRoute({
         survivors.push({
           rareTickets: state.rareTickets,
           catFood: state.catFood,
-          legendIds: new Set(state.legendIds),
-          uberIds: new Set(state.uberIds),
+          legendMask: state.legendMask,
+          uberMask: state.uberMask,
+          legendCount: state.legendCount,
+          uberCount: state.uberCount,
           catFoodSingles: state.catFoodSingles,
           elevenDraws: state.elevenDraws,
           routeLength: state.routeLength,
@@ -2009,9 +2305,10 @@ export function optimizeGachaRoute({
 
     routeLength: 0,
 
-    legendIds: new Set(),
-
-    uberIds: new Set(),
+    legendMask: 0n,
+    uberMask: 0n,
+    legendCount: 0,
+    uberCount: 0,
 
     requiredMask: emptyRequiredMask,
   };
@@ -2063,28 +2360,75 @@ export function optimizeGachaRoute({
   // キャラクター名を取得
   // ------------------------------------------------
 
-  const namesFor = (ids) => {
-    return [...ids]
-      .sort((a, b) => a - b)
-      .map((id) => {
-        const info = data.cats[String(id)];
+  const namesFor = (mask, idsByBit) => {
+    const result = [];
 
-        const name = Array.isArray(info?.name)
-          ? info.name[0]
-          : info?.name ?? `Unknown #${id}`;
+    for (let index = 0; index < idsByBit.length; index += 1) {
+      const bit = 1n << BigInt(index);
 
-        return {
-          id,
-          name,
-        };
-      });
+      if ((mask & bit) === 0n) {
+        continue;
+      }
+
+      const id = idsByBit[index];
+      const info = data.cats[String(id)];
+      const name = Array.isArray(info?.name)
+        ? info.name[0]
+        : info?.name ?? `Unknown #${id}`;
+
+      result.push({ id, name });
+    }
+
+    return result;
   };
 
   // ------------------------------------------------
   // 抽選位置一覧
   // ------------------------------------------------
 
-  const visitedPositions = best.route.flatMap(
+  // 永続リンクで保持していたルートを、出力時に一度だけ配列化する。
+  const bestRoute = [];
+  let routeNode = best.routeNode;
+
+  while (routeNode) {
+    bestRoute.push(routeNode.step);
+    routeNode = routeNode.next;
+  }
+
+  // 最終的に選ばれたルートだけ、抽選位置をA/Bトラックの絶対座標へ変換。
+  // 探索中の大量の遷移では座標変換を行わず、必要な場合だけ変換する。
+  const outputRoute = bestRoute.map((step) => {
+    const { origin, draws, ...publicStep } = step;
+
+    const mappedDraws = draws.map((draw) => {
+      const localPrefix = `${draw.sequence}${draw.track}`;
+      const suffix = draw.position.startsWith(localPrefix)
+        ? draw.position.slice(localPrefix.length)
+        : "";
+      const mapped = mapLocalPosition(
+        {
+          sequence: draw.sequence,
+          track: draw.track === "B" ? 1 : 0,
+        },
+        origin
+      );
+
+      return {
+        ...draw,
+        position: `${mapped.sequence}${mapped.track === 0 ? "A" : "B"}${suffix}`,
+        cell: mapped.cell,
+        sequence: mapped.sequence,
+        track: mapped.track === 0 ? "A" : "B",
+      };
+    });
+
+    return {
+      ...publicStep,
+      draws: mappedDraws,
+    };
+  });
+
+  const visitedPositions = outputRoute.flatMap(
     (step) => {
       return step.draws.map(
         (draw) => draw.position
@@ -2094,7 +2438,7 @@ export function optimizeGachaRoute({
 
   const visitedCells = [
     ...new Set(
-      best.route.flatMap((step) => {
+      outputRoute.flatMap((step) => {
         return step.draws.map(
           (draw) => draw.cell
         );
@@ -2106,7 +2450,7 @@ export function optimizeGachaRoute({
   // 連続操作をまとめたルート
   // ------------------------------------------------
 
-  const groupedRoute = groupRoute(best.route);
+  const groupedRoute = groupRoute(outputRoute);
 
   // ------------------------------------------------
   // 最終結果
@@ -2119,9 +2463,13 @@ export function optimizeGachaRoute({
 
     statesVisited,
     statesPruned,
+    statesBoundPruned,
 
     statesMemoized: memo.size,
+    memoHits,
     transitionsCached: transitionCache.size,
+    transitionCacheHits,
+    timelineSegments: segments.length,
 
     requiredCellsCount: requiredCellInfo.length,
 
@@ -2129,20 +2477,19 @@ export function optimizeGachaRoute({
 
     summary: {
       distinctLegend:
-        best.legendIds.size,
+        best.legendCount,
 
       distinctUber:
-        best.uberIds.size,
+        best.uberCount,
 
       distinctTotal:
-        best.legendIds.size +
-        best.uberIds.size,
+        best.legendCount + best.uberCount,
 
       legendCharacters:
-        namesFor(best.legendIds),
+        namesFor(best.legendMask, legendIdsByBit),
 
       uberCharacters:
-        namesFor(best.uberIds),
+        namesFor(best.uberMask, uberIdsByBit),
 
       pullsUsed:
         best.pullsUsed,
@@ -2161,7 +2508,7 @@ export function optimizeGachaRoute({
     },
 
     // 従来どおりの詳細ルート。
-    route: best.route,
+    route: outputRoute,
 
     // ×n形式にまとめた表示用ルート。
     groupedRoute,
