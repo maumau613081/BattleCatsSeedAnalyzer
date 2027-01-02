@@ -513,12 +513,9 @@ function buildTransition(
   // ----------------------------------------------
 
   if (actionType === "single") {
-    if (simulation.event.step_up) {
-      throw new Error(
-        "Step-up events cannot be simulated as single draws."
-      );
-    }
-
+    // ステップアップ開催中でも、通常のレアチケット単発は可能。
+    // ただし、ステップアップの3→5→7連そのものは別アクションとして
+    // 15回分をまとめて処理し、途中に単発を挟めないようにする。
     finalActual = firstActual;
 
     draws.push(finalActual);
@@ -2095,7 +2092,6 @@ export function optimizeGachaRoute({
       const { eventKey, event } = candidate;
 
       const canSingle =
-        !event.step_up &&
         state.rareTickets > 0;
 
       const canEleven =
@@ -2120,7 +2116,7 @@ export function optimizeGachaRoute({
       // ==========================================
 
       // 単発はレアチケットのみ。
-      // ステップアップでは使用しない。
+      // ステップアップ開催中でも単発は可能だが、3→5→7連の途中には挟めない。
       if (canSingle) {
         const transition = transitions.single;
 
@@ -2515,7 +2511,7 @@ export function optimizeGachaRoute({
           const { eventKey, event } = candidate;
           const actionTypes = [];
 
-          if (!event.step_up && state.rareTickets > 0) {
+          if (state.rareTickets > 0) {
             actionTypes.push("single");
           }
           if (!event.step_up && state.catFood >= CAT_FOOD_ELEVEN_COST) {
@@ -2841,7 +2837,7 @@ export function optimizeGachaRoute({
           for (const candidate of segment.events) {
             const { eventKey, event } = candidate;
             const actionTypes = [];
-            if (!event.step_up && state.rareTickets > 0) actionTypes.push("single");
+            if (state.rareTickets > 0) actionTypes.push("single");
             if (!event.step_up && state.catFood >= CAT_FOOD_ELEVEN_COST) actionTypes.push("eleven");
             if (event.step_up && state.catFood >= CAT_FOOD_STEP_UP_COST) actionTypes.push("step-up");
             if (actionTypes.length === 0) continue;
@@ -3070,7 +3066,7 @@ export function optimizeGachaRoute({
         for (const candidate of segment.events) {
           const { eventKey, event } = candidate;
           const actionTypes = [];
-          if (!event.step_up && state.rareTickets > 0) actionTypes.push("single");
+          if (state.rareTickets > 0) actionTypes.push("single");
           if (!event.step_up && state.catFood >= CAT_FOOD_ELEVEN_COST) actionTypes.push("eleven");
           if (event.step_up && state.catFood >= CAT_FOOD_STEP_UP_COST) actionTypes.push("step-up");
           if (actionTypes.length === 0) continue;
