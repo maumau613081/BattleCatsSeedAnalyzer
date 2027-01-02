@@ -32,6 +32,9 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Verify optimizer correctness
+        run: npm run verify:all
+
       - name: Build
         run: npm run build
 

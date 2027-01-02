@@ -1,0 +1,36 @@
+
+> battlecatsseedanalyzer@0.0.0 verify:all
+> npm run verify:required-cells && npm run verify:differential && npm run verify:screen-route
+
+
+> battlecatsseedanalyzer@0.0.0 verify:required-cells
+> node verification/required-cell-coordinate-regression.mjs
+
+PASS 幼獣アル1-Aとメタル1-A（同じローカル座標・異なるイベント）: status=search-incomplete, statesVisited=1
+PASS 幼獣アル1-A・アクセル1-A・メタル1-A（3イベント）: status=search-incomplete, statesVisited=1
+PASS 同一必須セルの重複指定: status=ok, statesVisited=1
+PASS 探索上限時に不可能と断定せず、search-incompleteを返す
+PASS Seed 445147688で幼獣アル1-Aとメタル2-Aを同時に含む実行可能ルートを発見（最適性は未保証）
+
+> battlecatsseedanalyzer@0.0.0 verify:differential
+> node verification/differential-optimizer-current.mjs
+
+PASS zero resources, one banner: status=ok, states=1, optimal=true
+PASS one ticket, one banner: status=ok, states=2, optimal=true
+PASS three tickets, one banner: status=ok, states=4, optimal=true
+PASS two tickets and one 11-pull: status=ok, states=6, optimal=true
+PASS two tickets and one step-up: status=ok, states=9, optimal=true
+PASS all action classes: status=ok, states=100, optimal=true
+PASS three banners: status=ok, states=234, optimal=true
+PASS required Al 1-A: status=ok, states=5, optimal=true
+PASS required Metal 2-A: status=ok, states=19, optimal=true
+PASS required cells across banners: status=ok, states=18541, optimal=true
+PASS required cell impossible due no availability: status=required-cells-unreachable, states=0, optimal=true
+PASS prior Rare draw context: status=ok, states=24, optimal=true
+PASS low-state incomplete search: status=ok, states=100, optimal=false
+PASS all 13 differential cases matched exactly.
+
+> battlecatsseedanalyzer@0.0.0 verify:screen-route
+> node verification/validate-screen-route.mjs
+
+{"elapsedMs":5060.03,"status":"ok","optimalityGuaranteed":false,"statesVisited":1000000,"routeActions":137,"pullsUsed":219,"distinctLegend":0,"distinctUber":16,"remainingRareTickets":0,"remainingCatFood":1200,"requiredCellsVerified":2,"routeReplay":"passed","resourceAccounting":"passed","uniqueCharacterCounts":"passed"}
