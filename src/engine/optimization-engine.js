@@ -24,10 +24,9 @@ const PROGRESS_INTERVAL_STATES = 10_000;
 // 探索結果や最適性には影響しない。
 const MAX_TRANSITION_CACHE_ENTRIES = 20_000;
 
-// メモ化結果とPareto候補の保存数にも上限を設ける。
-// 上限後はキャッシュを追加しないだけなので、正確性は変わらない。
+// メモ化結果の保存数に上限を設ける。
+// 上限後は新しい結果を保存しないだけなので、正確性は変わらない。
 const MAX_MEMO_ENTRIES = 250_000;
-const MAX_DOMINANCE_ENTRIES = 100_000;
 
 // 必須セルの通過状況は数値またはBigIntのビットマスクで管理する。
 // Setの複製・ソート・文字列化を探索状態ごとに行わない。
@@ -480,14 +479,13 @@ function buildTransition(
   nextRaritySeed,
   lastCat,
   origin,
-  actionType
+  actionType,
+  suppliedSimulation = null
 ) {
-  const initialSeed = retreatSeed(nextRaritySeed);
-
-  const simulation = simulateTracks(
+  const simulation = suppliedSimulation ?? simulateTracks(
     data,
     eventKey,
-    initialSeed,
+    retreatSeed(nextRaritySeed),
     LOOKAHEAD_ROWS,
     {
       lastRoll: lastCat,
@@ -717,46 +715,13 @@ export function simulateGachaAction({
 // --------------------------------------------------
 
 function makeStateKey(state) {
-  // Legend / Uberの獲得集合はBigIntビットセットで保持する。
-  // Setの複製・ソートを避け、キー生成を定数に近い処理へ置き換える。
-  return [
-    state.segmentIndex,
-    state.nextRaritySeed,
-    state.lastCat?.id ?? "-",
-    state.lastCat?.rarity ?? "-",
-    state.origin.sequence,
-    state.origin.track,
-    state.rareTickets,
-    state.catFood,
-    // 累積タイブレーク値は未来の操作可能性を変えない。
-    // solve()が返すのはsuffixの結果なので、同じ将来状態なら共有できる。
-    state.legendMask.toString(36),
-    state.uberMask.toString(36),
-    requiredMaskKey(state.requiredMask),
-  ].join(";");
-}
-
-// 同じ抽選位置・開催区間にある状態をまとめるキー。
-// 必須セルの通過状況・資源・獲得済みキャラクターはPareto比較する。
-function makeDominanceKey(state) {
-  return [
-    state.segmentIndex,
-    state.nextRaritySeed,
-    state.lastCat?.id ?? "-",
-    state.lastCat?.rarity ?? "-",
-    state.origin.sequence,
-    state.origin.track,
-  ].join(";");
-}
-
-function isRequiredMaskSuperset(maskA, maskB) {
-  // Aの方が多くの必須セルを既に通過している状態なら、
-  // Bで残っている条件を満たすルートはAでも必ず条件を満たす。
-  return (maskA & maskB) === maskB;
-}
-
-function isBitmaskSuperset(maskA, maskB) {
-  return (maskA & maskB) === maskB;
+  // 直前キャラがRareの場合だけ、次のガチャで同IDのRare重複再抽選に影響する。
+  // 非Rareの直前キャラは、次の抽選がRareで同IDになることがないためキーから除外する。
+  // 累積タイブレーク値はsuffix探索の結果に影響しないため含めない。
+  const lastCatPart = state.lastCat?.rarity === RARITY.RARE
+    ? `${state.lastCat.id};${state.lastCat.rarity};`
+    : "-;-;";
+  return `${state.segmentIndex};${state.nextRaritySeed};${lastCatPart}${state.origin.sequence};${state.origin.track};${state.rareTickets};${state.catFood};${state.legendMask.toString(36)};${state.uberMask.toString(36)};${requiredMaskKey(state.requiredMask)}`;
 }
 
 const POPCOUNT_16 = new Uint8Array(1 << 16);
@@ -777,45 +742,6 @@ function countSetBits(mask) {
   }
 
   return count;
-}
-
-// AがB以上の資源・キャラクターを持ち、同じ将来状態にいるなら、
-// Bから可能な選択はAからも可能。さらに既存の優先順位もAが劣らない
-// 場合に限り、Bの探索を省略できる。
-function dominatesState(a, b) {
-  // まず数値比較だけで多くの候補を除外し、BigInt演算を後回しにする。
-  if (
-    a.rareTickets < b.rareTickets ||
-    a.catFood < b.catFood ||
-    a.catFoodSingles > b.catFoodSingles ||
-    a.elevenDraws < b.elevenDraws ||
-    a.routeLength > b.routeLength ||
-    a.legendCount < b.legendCount ||
-    a.uberCount < b.uberCount
-  ) {
-    return false;
-  }
-
-  if (!isRequiredMaskSuperset(a.requiredMask, b.requiredMask)) {
-    return false;
-  }
-
-  // 同じ獲得集合なら包含判定を省略できる。
-  if (
-    a.legendMask !== b.legendMask &&
-    !isBitmaskSuperset(a.legendMask, b.legendMask)
-  ) {
-    return false;
-  }
-
-  if (
-    a.uberMask !== b.uberMask &&
-    !isBitmaskSuperset(a.uberMask, b.uberMask)
-  ) {
-    return false;
-  }
-
-  return true;
 }
 
 // --------------------------------------------------
@@ -873,6 +799,7 @@ function remainingDrawBudget(state) {
     maxCatFoodPulls(state.catFood)
   );
 }
+
 
 // --------------------------------------------------
 // 最適解の比較
@@ -1057,8 +984,9 @@ function groupRoute(route) {
 // 2. 必須セルのガチャ開催期間を探索前に解析。
 // 3. 現在の抽選位置より前の必須セルを早期に枝刈り。
 // 4. 開催終了後に未通過の必須セルが残る状態を早期に枝刈り。
-// 5. 抽選遷移はtransitionCacheで再利用。
-// 6. 探索結果は完全に探索できた状態だけmemoに保存する。
+// 5. 抽選遷移はtransitionCacheで再利用し、単発／11連の共通計算を共有。
+// 6. 探索全体で暫定最良解を共有し、資源量と将来poolの上界で安全に枝刈り。
+// 7. コストの大きいPareto frontierを使わず、完全状態のmemo化で重複を再利用。
 // --------------------------------------------------
 
 export function optimizeGachaRoute({
@@ -1110,7 +1038,7 @@ export function optimizeGachaRoute({
     );
   }
 
-    // ----------------------------------------------
+  // ----------------------------------------------
   // 必須通過セルの確認
   // ----------------------------------------------
 
@@ -1144,11 +1072,7 @@ export function optimizeGachaRoute({
       : 1 << index;
   };
 
-  const hasRequiredBit = (mask, bit) => {
-    return useBigIntMask
-      ? (mask & bit) !== 0n
-      : (mask & bit) !== 0;
-  };
+
 
   const addRequiredBit = (mask, bit) => mask | bit;
 
@@ -1175,8 +1099,9 @@ export function optimizeGachaRoute({
 
     if (
       !eventKey ||
-      !Number.isInteger(sequence) ||
+      !Number.isSafeInteger(sequence) ||
       sequence < 1 ||
+      sequence > Math.floor((Number.MAX_SAFE_INTEGER - 3) / 4) ||
       !["A", "B"].includes(track) ||
       !["normal", "guaranteed"].includes(type)
     ) {
@@ -1210,6 +1135,45 @@ export function optimizeGachaRoute({
       lastSegmentIndex: -1,
     };
   });
+
+  // 同じ絶対Seed位置（例：1-A）を、異なるガチャで同時に要求している場合、
+  // その位置では1つのガチャしか引けないため、同時達成は不可能。
+  // 大規模探索を始める前に矛盾を明示する。
+  const requiredEventsByPosition = new Map();
+
+  for (const info of requiredCellInfo) {
+    const positionKey = `${info.sequence}|${info.track}`;
+    const existing = requiredEventsByPosition.get(positionKey) ?? new Map();
+    existing.set(info.eventKey, [...(existing.get(info.eventKey) ?? []), info.key]);
+    requiredEventsByPosition.set(positionKey, existing);
+  }
+
+  for (const [positionKey, eventMap] of requiredEventsByPosition) {
+    if (eventMap.size > 1) {
+      const positionLabel = positionKey.replace('|', '-');
+      const conflictingKeys = [...eventMap.values()].flat();
+      const conflictingGroups = [...eventMap.entries()].map(([eventKey, cellKeys]) => {
+        const eventName = data.events?.[eventKey]?.name ?? eventKey;
+        return `${eventName}（${cellKeys.join("、")}）`;
+      });
+
+      return {
+        status: "required-cells-conflict",
+        message:
+          `Seed位置「${positionLabel}」を異なるガチャで同時に必須指定しています。` +
+          `同じSeed位置では1つのガチャしか引けないため、次のセルは同時に通過できません：${conflictingGroups.join(" ／ ")}`,
+        route: [],
+        groupedRoute: [],
+        statesVisited: 0,
+        statesPruned: 0,
+        statesMemoized: 0,
+        requiredCellsCount: requiredCellInfo.length,
+        conflictingRequiredCells: conflictingKeys,
+        optimalityGuaranteed: true,
+        warnings: [],
+      };
+    }
+  }
 
   // すべての必須セルが通過済みかを判定するためのマスク。
   const allRequiredMask =
@@ -1441,6 +1405,53 @@ export function optimizeGachaRoute({
     }
   }
 
+
+  // 各区間以降に通常ガチャ／ステップアップが一度でも開催されるかを
+  // 後ろから集計する。上界計算専用で、実際の選択可能期間は変更しない。
+  const suffixActionAvailability = Array(segments.length + 1);
+  suffixActionAvailability[segments.length] = {
+    hasNormal: false,
+    hasStepUp: false,
+  };
+
+  for (let index = segments.length - 1; index >= 0; index -= 1) {
+    let hasNormal = suffixActionAvailability[index + 1].hasNormal;
+    let hasStepUp = suffixActionAvailability[index + 1].hasStepUp;
+
+    for (const candidate of segments[index].events) {
+      if (candidate.event.step_up) {
+        hasStepUp = true;
+      } else {
+        hasNormal = true;
+      }
+    }
+
+    suffixActionAvailability[index] = { hasNormal, hasStepUp };
+  }
+
+  // 各必須セルの開催期限をビットマスク化する。
+  // segmentIndexに入った時点で、lastSegmentIndex < segmentIndex のセルは
+  // 未通過なら到達不能になる。探索状態ごとの全件走査をなくす。
+  const requiredExpiryBits = Array.from(
+    { length: segments.length + 1 },
+    () => []
+  );
+
+  for (const info of requiredCellInfo) {
+    requiredExpiryBits[info.lastSegmentIndex + 1].push(info.bit);
+  }
+
+  const expiredRequiredMaskBySegment = Array(segments.length + 1);
+  let expiredRequiredMask = emptyRequiredMask;
+
+  for (let index = 0; index <= segments.length; index += 1) {
+    for (const bit of requiredExpiryBits[index]) {
+      expiredRequiredMask |= bit;
+    }
+
+    expiredRequiredMaskBySegment[index] = expiredRequiredMask;
+  }
+
   // ----------------------------------------------
   // 将来獲得し得るLegend/Uberの安全な上界を事前計算
   // ----------------------------------------------
@@ -1514,18 +1525,18 @@ export function optimizeGachaRoute({
   // ローカル座標の遷移キャッシュ。originが異なる状態間でも抽選結果を共有する。
   const transitionCache = new Map();
   let transitionCacheHits = 0;
+  let transitionSimulations = 0;
+  let transitionActionsBuilt = 0;
   let memoHits = 0;
 
   const memo = new Map();
 
-  // 同じ将来状態に対する、完了済みの非劣状態だけを保持する。
-  // 未完了の探索結果を根拠に枝刈りすることはない。
-  const dominanceFrontiers = new Map();
-  let dominanceEntries = 0;
 
   let statesVisited = 0;
   let statesPruned = 0;
   let statesBoundPruned = 0;
+  let statesGlobalBoundPruned = 0;
+  let requiredExpiryChecks = 0;
 
   // 1万状態ごと、または探索上限に到達した時点で進捗を通知する。
   // 通知処理の失敗によって最適化そのものが止まらないようにする。
@@ -1551,6 +1562,9 @@ export function optimizeGachaRoute({
         statesMemoized: memo.size,
         memoHits,
         transitionCacheHits,
+        transitionSimulations,
+        transitionActionsBuilt,
+        statesGlobalBoundPruned,
         timelineSegments: segments.length,
         maxStates: stateLimit,
         stateLimitReached: reachedStateLimit,
@@ -1564,62 +1578,91 @@ export function optimizeGachaRoute({
   // 抽選結果を取得
   // ----------------------------------------------
 
-  const getTransition = (
-    state,
-    eventKey,
-    actionType
-  ) => {
-    const key = [
+  // 同じイベント・Seed・直前キャラクターからの単発／11連は、
+  // 抽選シミュレーション自体が同一。利用可能な操作分を一度の
+  // simulateTracks() からまとめて構築し、重複シミュレーションを避ける。
+  const getTransitions = (state, eventKey, actionTypes) => {
+    const localByAction = Object.create(null);
+    const missingActionTypes = [];
+    const relevantLastCat = state.lastCat?.rarity === RARITY.RARE
+      ? state.lastCat
+      : null;
+    const keyPrefix = [
       eventKey,
       state.nextRaritySeed,
-      state.lastCat?.id ?? "-",
-      state.lastCat?.rarity ?? "-",
-      actionType,
+      relevantLastCat?.id ?? "-",
+      relevantLastCat?.rarity ?? "-",
     ].join("|");
 
-    let localTransition = transitionCache.get(key);
+    for (const actionType of actionTypes) {
+      const key = `${keyPrefix}|${actionType}`;
+      const cached = transitionCache.get(key);
 
-    if (!localTransition) {
-      // 座標変換を除いたローカル結果をキャッシュする。
-      // originが異なる状態間でも同じ抽選シミュレーションを共有できる。
-      localTransition = buildTransition(
-        data,
-        eventKey,
-        state.nextRaritySeed,
-        state.lastCat,
-        { sequence: 1, track: 0 },
-        actionType
-      );
-
-      // Mapは挿入順を保持するため、最も古い項目から削除できる。
-      if (transitionCache.size >= MAX_TRANSITION_CACHE_ENTRIES) {
-        const oldestKey = transitionCache.keys().next().value;
-        transitionCache.delete(oldestKey);
+      if (cached) {
+        transitionCacheHits += 1;
+        localByAction[actionType] = cached;
+      } else {
+        missingActionTypes.push(actionType);
       }
-
-      transitionCache.set(key, localTransition);
-    } else {
-      transitionCacheHits += 1;
     }
 
-    // 抽選ノードはローカル座標のまま渡す。探索中に毎回15個程度の
-    // drawオブジェクトを座標変換・複製するのを避け、必要セル判定と
-    // 最終ルート出力のタイミングだけで絶対座標へ変換する。
-    const mappedNext = mapLocalPosition(
-      {
-        sequence: localTransition.nextOrigin.sequence,
-        track: localTransition.nextOrigin.track,
-      },
-      state.origin
-    );
+    if (missingActionTypes.length > 0) {
+      const simulation = simulateTracks(
+        data,
+        eventKey,
+        retreatSeed(state.nextRaritySeed),
+        LOOKAHEAD_ROWS,
+        { lastRoll: relevantLastCat }
+      );
+      transitionSimulations += 1;
 
-    return {
-      ...localTransition,
-      nextOrigin: {
-        sequence: mappedNext.sequence,
-        track: mappedNext.track,
-      },
-    };
+      for (const actionType of missingActionTypes) {
+        const key = `${keyPrefix}|${actionType}`;
+        const localTransition = buildTransition(
+          data,
+          eventKey,
+          state.nextRaritySeed,
+          relevantLastCat,
+          { sequence: 1, track: 0 },
+          actionType,
+          simulation
+        );
+
+        if (transitionCache.size >= MAX_TRANSITION_CACHE_ENTRIES) {
+          const oldestKey = transitionCache.keys().next().value;
+          transitionCache.delete(oldestKey);
+        }
+
+        transitionCache.set(key, localTransition);
+        localByAction[actionType] = localTransition;
+        transitionActionsBuilt += 1;
+      }
+    }
+
+    // キャッシュ内の遷移はローカル座標のまま保持し、呼び出し元の
+    // originに応じた次位置だけをここで変換する。
+    const result = Object.create(null);
+
+    for (const actionType of actionTypes) {
+      const localTransition = localByAction[actionType];
+      const mappedNext = mapLocalPosition(
+        {
+          sequence: localTransition.nextOrigin.sequence,
+          track: localTransition.nextOrigin.track,
+        },
+        state.origin
+      );
+
+      result[actionType] = {
+        ...localTransition,
+        nextOrigin: {
+          sequence: mappedNext.sequence,
+          track: mappedNext.track,
+        },
+      };
+    }
+
+    return result;
   };
 
   // ----------------------------------------------
@@ -1704,28 +1747,146 @@ export function optimizeGachaRoute({
   // 未通過の必須セルのうち、現在の状態から既に到達不能なものが
   // 一つでもあれば、この状態から先を探索する必要はない。
   const hasUnreachableRequiredCell = (state) => {
-    for (const info of requiredCellInfo) {
-      // すでに通過した必須セルは確認しない。
-      if (hasRequiredBit(state.requiredMask, info.bit)) {
-        continue;
-      }
-
-      // 必須セルのガチャ開催期間が終了した場合だけ、
-      // 到達不能と判断する。
-      if (state.segmentIndex > info.lastSegmentIndex) {
-        return true;
-      }
+    if (requiredCellInfo.length === 0) {
+      return false;
     }
 
-    return false;
+    requiredExpiryChecks += 1;
+
+    const expiredMask =
+      expiredRequiredMaskBySegment[state.segmentIndex] ??
+      expiredRequiredMaskBySegment[segments.length];
+
+    // 期限切れセルのうち、まだ通過していないビットが1つでもあれば到達不能。
+    return useBigIntMask
+      ? (expiredMask & ~state.requiredMask) !== 0n
+      : (expiredMask & ~state.requiredMask) !== 0;
   };
 
+
+  // 残り開催区間で実際に存在する操作種別だけを用いた、安全側の抽選上界。
+  // 通常ガチャとステップアップが別々の期間に存在していても、資源を
+  // 自由に組み合わせられるものとして数えるため、実現可能数を過小評価しない。
+  const remainingDrawUpperBound = (state) => {
+    const availability =
+      suffixActionAvailability[state.segmentIndex] ??
+      suffixActionAvailability[segments.length];
+
+    if (!availability.hasNormal && !availability.hasStepUp) {
+      return 0;
+    }
+
+    let maximum = availability.hasNormal
+      ? state.rareTickets
+      : 0;
+
+    if (availability.hasNormal && availability.hasStepUp) {
+      maximum += maxCatFoodPulls(state.catFood);
+    } else if (availability.hasNormal) {
+      maximum +=
+        Math.floor(state.catFood / CAT_FOOD_ELEVEN_COST) *
+        ELEVEN_PULL_COUNT;
+    } else {
+      maximum +=
+        Math.floor(state.catFood / CAT_FOOD_STEP_UP_COST) *
+        STEP_UP_PULL_COUNT;
+    }
+
+    return maximum;
+  };
 
   // 現在のbestを超える可能性がない状態は、このsolve内の枝から省略できる。
   // bestが有効な解である場合に限り、primary / legendの上界が厳密に劣る
   // ときだけ枝刈りする。同点の場合は既存のタイブレークを調べるため探索する。
+  // DFS全体で共有する実行可能解の下界。
+  // 同点時のタイブレークは枝刈りに使わず、primary objectiveが
+  // 厳密に劣ることを証明できる場合だけグローバル枝刈りする。
+  let globalBestTotal = -1;
+  let globalBestLegend = -1;
+
+  const updateGlobalIncumbent = (state, valid) => {
+    if (!valid) return;
+
+    const total = state.legendCount + state.uberCount;
+    if (
+      total > globalBestTotal ||
+      (total === globalBestTotal && state.legendCount > globalBestLegend)
+    ) {
+      globalBestTotal = total;
+      globalBestLegend = state.legendCount;
+    }
+  };
+
+
+
+  // 親側の分岐判定で一度だけ上界を計算し、global incumbentと
+  // solve内bestの両方を検査する。先に資源だけの軽い上界を使い、
+  // 必要な場合に限ってBigIntのpopcountを行う。
   const canPotentiallyBeat = (state, best) => {
-    if (!best.valid) {
+    const currentTotal = state.legendCount + state.uberCount;
+    const globalNeedsCheck =
+      globalBestTotal >= 0 &&
+      (
+        currentTotal < globalBestTotal ||
+        (
+          currentTotal === globalBestTotal &&
+          state.legendCount < globalBestLegend
+        )
+      );
+
+    // 最良解がなく、global incumbentもこの状態より強くないなら、
+    // 上界計算自体を省略できる。
+    if (!best.valid && !globalNeedsCheck) {
+      return true;
+    }
+
+    const drawBudget = remainingDrawUpperBound(state);
+    const resourceOnlyUpperTotal = currentTotal + drawBudget;
+
+    if (
+      globalNeedsCheck &&
+      resourceOnlyUpperTotal < globalBestTotal
+    ) {
+      statesGlobalBoundPruned += 1;
+      return false;
+    }
+
+    const bestTotal = best.valid
+      ? best.legendCount + best.uberCount
+      : -1;
+
+    if (
+      best.valid &&
+      resourceOnlyUpperTotal < bestTotal
+    ) {
+      return false;
+    }
+
+    // 今後1回も抽選できない場合は、pool maskやBigIntを調べなくても
+    // 現在の獲得数だけで上界が確定する。
+    if (drawBudget === 0) {
+      if (
+        globalNeedsCheck &&
+        currentTotal === globalBestTotal &&
+        state.legendCount < globalBestLegend
+      ) {
+        statesGlobalBoundPruned += 1;
+        return false;
+      }
+
+      if (
+        best.valid &&
+        (
+          currentTotal < bestTotal ||
+          (
+            currentTotal === bestTotal &&
+            state.legendCount < best.legendCount
+          )
+        )
+      ) {
+        return false;
+      }
+
       return true;
     }
 
@@ -1740,40 +1901,55 @@ export function optimizeGachaRoute({
       potential.uberMask & ~state.uberMask
     );
 
-    const drawBudget = remainingDrawBudget(state);
-    const currentTotal = state.legendCount + state.uberCount;
-    const upperTotal =
-      currentTotal +
-      Math.min(
-        possibleNewLegends + possibleNewUbers,
-        drawBudget
-      );
+    const upperTotal = currentTotal + Math.min(
+      possibleNewLegends + possibleNewUbers,
+      drawBudget
+    );
+    const upperLegend = state.legendCount + Math.min(
+      possibleNewLegends,
+      drawBudget
+    );
 
-    const bestTotal = best.legendCount + best.uberCount;
-
-    if (upperTotal < bestTotal) {
+    // poolに存在しない種類は獲得できないことも考慮したグローバル上界。
+    // totalまたは伝説レア数で既知の実行可能解を厳密に下回る場合のみ枝刈り。
+    if (
+      globalNeedsCheck &&
+      (
+        upperTotal < globalBestTotal ||
+        (
+          upperTotal === globalBestTotal &&
+          upperLegend < globalBestLegend
+        )
+      )
+    ) {
+      statesGlobalBoundPruned += 1;
       return false;
     }
 
-    if (upperTotal === bestTotal) {
-      const upperLegend =
-        state.legendCount +
-        Math.min(possibleNewLegends, drawBudget);
-
-      if (upperLegend < best.legendCount) {
-        return false;
-      }
+    if (
+      best.valid &&
+      (
+        upperTotal < bestTotal ||
+        (
+          upperTotal === bestTotal &&
+          upperLegend < best.legendCount
+        )
+      )
+    ) {
+      return false;
     }
 
     return true;
   };
 
 
+
+
   // ----------------------------------------------
   // 再帰的に最適ルートを探索
   // ----------------------------------------------
 
-  const solve = (state) => {
+  const solve = (state, isRoot = false) => {
     const key = makeStateKey(state);
 
     // --------------------------------------------
@@ -1819,17 +1995,10 @@ export function optimizeGachaRoute({
         (state.requiredMask & allRequiredMask) === allRequiredMask,
     };
 
-    // --------------------------------------------
-    // 完了済み状態による安全なPareto枝刈り
-    // --------------------------------------------
+    // 必須条件をすべて満たした状態は、その時点で終了しても実行可能。
+    // これを全探索共通のincumbentとして保持する。
+    updateGlobalIncumbent(state, terminal.valid);
 
-    const dominanceKey = makeDominanceKey(state);
-    const frontier = dominanceFrontiers.get(dominanceKey);
-
-    if (frontier?.some((knownState) => dominatesState(knownState, state))) {
-      statesPruned += 1;
-      return terminal;
-    }
 
     // --------------------------------------------
     // 到達不能な状態を早期に枝刈り
@@ -1880,6 +2049,12 @@ export function optimizeGachaRoute({
 
     let best = terminal;
 
+    // 探索開始前に作成した実行可能な初期候補をrootのbestへ反映する。
+    // これは枝刈り用のincumbentであり、厳密探索の分岐はすべて残す。
+    if (isRoot && initialHeuristicResult && isBetter(initialHeuristicResult, best)) {
+      best = cloneResult(initialHeuristicResult);
+    }
+
     // この状態からの全分岐を調べられたか。
     let allBranchesComplete = true;
 
@@ -1919,22 +2094,35 @@ export function optimizeGachaRoute({
     for (const candidate of segment.events) {
       const { eventKey, event } = candidate;
 
+      const canSingle =
+        !event.step_up &&
+        state.rareTickets > 0;
+
+      const canEleven =
+        !event.step_up &&
+        state.catFood >= CAT_FOOD_ELEVEN_COST;
+
+      const canStepUp =
+        event.step_up &&
+        state.catFood >= CAT_FOOD_STEP_UP_COST;
+
+      const actionTypes = [];
+      if (canSingle) actionTypes.push("single");
+      if (canEleven) actionTypes.push("eleven");
+      if (canStepUp) actionTypes.push("step-up");
+
+      const transitions = actionTypes.length > 0
+        ? getTransitions(state, eventKey, actionTypes)
+        : null;
+
       // ==========================================
       // レアチケット単発
       // ==========================================
 
       // 単発はレアチケットのみ。
       // ステップアップでは使用しない。
-      const canSingle =
-        !event.step_up &&
-        state.rareTickets > 0;
-
       if (canSingle) {
-        const transition = getTransition(
-          state,
-          eventKey,
-          "single"
-        );
+        const transition = transitions.single;
 
         const collected = collectCharacters(
           transition.draws,
@@ -2026,15 +2214,8 @@ export function optimizeGachaRoute({
       // 通常ネコカン11連
       // ==========================================
 
-      if (
-        !event.step_up &&
-        state.catFood >= CAT_FOOD_ELEVEN_COST
-      ) {
-        const transition = getTransition(
-          state,
-          eventKey,
-          "eleven"
-        );
+      if (canEleven) {
+        const transition = transitions.eleven;
 
         const collected = collectCharacters(
           transition.draws,
@@ -2132,15 +2313,8 @@ export function optimizeGachaRoute({
       // ステップアップ15連
       // ==========================================
 
-      if (
-        event.step_up &&
-        state.catFood >= CAT_FOOD_STEP_UP_COST
-      ) {
-        const transition = getTransition(
-          state,
-          eventKey,
-          "step-up"
-        );
+      if (canStepUp) {
+        const transition = transitions["step-up"];
 
         const collected = collectCharacters(
           transition.draws,
@@ -2244,36 +2418,7 @@ export function optimizeGachaRoute({
         memo.set(key, cloneResult(best));
       }
 
-      // 完全に探索できた状態だけをPareto候補として登録する。
-      // 既存候補を支配する場合は古い候補を取り除き、
-      // 非劣候補の集合を小さく保つ。
-      if (dominanceEntries < MAX_DOMINANCE_ENTRIES) {
-        const currentFrontier =
-          dominanceFrontiers.get(dominanceKey) ?? [];
 
-        const survivors = currentFrontier.filter(
-          (knownState) => !dominatesState(state, knownState)
-        );
-
-        dominanceEntries -=
-          currentFrontier.length - survivors.length;
-
-        survivors.push({
-          rareTickets: state.rareTickets,
-          catFood: state.catFood,
-          legendMask: state.legendMask,
-          uberMask: state.uberMask,
-          legendCount: state.legendCount,
-          uberCount: state.uberCount,
-          catFoodSingles: state.catFoodSingles,
-          elevenDraws: state.elevenDraws,
-          routeLength: state.routeLength,
-          requiredMask: state.requiredMask,
-        });
-
-        dominanceEntries += 1;
-        dominanceFrontiers.set(dominanceKey, survivors);
-      }
     }
 
     return best;
@@ -2313,7 +2458,727 @@ export function optimizeGachaRoute({
     requiredMask: emptyRequiredMask,
   };
 
-    const best = solve(initialState);
+    // ------------------------------------------------
+  // 厳密探索前の初期実行可能解を複数の貪欲方針で生成
+  // ------------------------------------------------
+  // これらは探索順序を改善するための候補生成にのみ使う。
+  // 近似候補で探索範囲を削ることはなく、最終的な最適性は後続の
+  // 完全なBranch and Bound探索によってのみ保証する。
+  let initialHeuristicResult = null;
+  let initialHeuristicState = null;
+  let heuristicRuns = 0;
+  let heuristicTransitionsConsidered = 0;
+
+  if (requiredCellInfo.length === 0) {
+    const eventScores = new Map();
+
+    const getGreedyEventScore = (candidate, state) => {
+      let poolMasks = eventScores.get(candidate.eventKey);
+      if (!poolMasks) {
+        poolMasks = getEventPotentialMasks(candidate);
+        eventScores.set(candidate.eventKey, poolMasks);
+      }
+
+      const uncollectedLegend = poolMasks.legendMask & ~state.legendMask;
+      const uncollectedUber = poolMasks.uberMask & ~state.uberMask;
+      return {
+        total: countSetBits(uncollectedLegend) +
+          countSetBits(uncollectedUber),
+        legend: countSetBits(uncollectedLegend),
+      };
+    };
+
+    const buildGreedyCandidate = (startSegment, scoreMode, maxActionsPerSegment) => {
+      let state = {
+        ...initialState,
+        segmentIndex: startSegment,
+        origin: { ...initialState.origin },
+      };
+      const steps = [];
+      let pullsUsed = 0;
+      let actionsInSegment = 0;
+      let guard = 0;
+
+      while (state.segmentIndex < segments.length && guard < 1000) {
+        guard += 1;
+        const segment = segments[state.segmentIndex];
+
+        if (!segment || segment.events.length === 0) {
+          state.segmentIndex += 1;
+          actionsInSegment = 0;
+          continue;
+        }
+
+        const options = [];
+
+        for (const candidate of segment.events) {
+          const { eventKey, event } = candidate;
+          const actionTypes = [];
+
+          if (!event.step_up && state.rareTickets > 0) {
+            actionTypes.push("single");
+          }
+          if (!event.step_up && state.catFood >= CAT_FOOD_ELEVEN_COST) {
+            actionTypes.push("eleven");
+          }
+          if (event.step_up && state.catFood >= CAT_FOOD_STEP_UP_COST) {
+            actionTypes.push("step-up");
+          }
+          if (actionTypes.length === 0) continue;
+
+          const transitions = getTransitions(state, eventKey, actionTypes);
+          const poolScore = getGreedyEventScore(candidate, state);
+
+          for (const actionType of actionTypes) {
+            const transition = transitions[actionType];
+            const collected = collectCharacters(
+              transition.draws,
+              state.legendMask,
+              state.uberMask,
+              state.legendCount,
+              state.uberCount
+            );
+
+            const newLegend = collected.legendCount - state.legendCount;
+            const newUber = collected.uberCount - state.uberCount;
+            const newTotal = newLegend + newUber;
+            const pullCount = actionType === "single"
+              ? 1
+              : actionType === "eleven"
+                ? ELEVEN_PULL_COUNT
+                : STEP_UP_PULL_COUNT;
+
+            let nextState;
+            if (actionType === "single") {
+              nextState = {
+                ...state,
+                routeLength: state.routeLength + 1,
+                nextRaritySeed: transition.nextRaritySeed,
+                lastCat: transition.nextLastCat,
+                origin: transition.nextOrigin,
+                rareTickets: state.rareTickets - 1,
+                ...collected,
+                requiredMask: collectRequiredMask(
+                  transition.draws, eventKey, state.requiredMask, state.origin
+                ),
+              };
+            } else if (actionType === "eleven") {
+              nextState = {
+                ...state,
+                routeLength: state.routeLength + 1,
+                nextRaritySeed: transition.nextRaritySeed,
+                lastCat: transition.nextLastCat,
+                origin: transition.nextOrigin,
+                catFood: state.catFood - CAT_FOOD_ELEVEN_COST,
+                elevenDraws: state.elevenDraws + 1,
+                ...collected,
+                requiredMask: collectRequiredMask(
+                  transition.draws, eventKey, state.requiredMask, state.origin
+                ),
+              };
+            } else {
+              nextState = {
+                ...state,
+                routeLength: state.routeLength + 1,
+                nextRaritySeed: transition.nextRaritySeed,
+                lastCat: transition.nextLastCat,
+                origin: transition.nextOrigin,
+                catFood: state.catFood - CAT_FOOD_STEP_UP_COST,
+                ...collected,
+                requiredMask: collectRequiredMask(
+                  transition.draws, eventKey, state.requiredMask, state.origin
+                ),
+              };
+            }
+
+            const step = {
+              date: segment.startDate,
+              eventKey,
+              eventName: event.name ?? eventKey,
+              action: actionType === "single"
+                ? "rare-ticket-single"
+                : actionType === "eleven"
+                  ? "cat-food-11-draw"
+                  : "step-up",
+              actionLabel: actionType === "single"
+                ? "レアチケット単発"
+                : actionType === "eleven"
+                  ? event.guaranteed
+                    ? "ネコカン11連（確定枠あり）"
+                    : "ネコカン11連"
+                  : "ステップアップ（3→5→7連）",
+              pullCount,
+              origin: state.origin,
+              draws: transition.draws,
+            };
+
+            const option = {
+              nextState,
+              step,
+              pullCount,
+              newTotal,
+              newLegend,
+              poolTotal: poolScore.total,
+              poolLegend: poolScore.legend,
+              actionType,
+              eventKey,
+            };
+            options.push(option);
+            heuristicTransitionsConsidered += 1;
+          }
+        }
+
+        if (options.length === 0) {
+          state.segmentIndex += 1;
+          actionsInSegment = 0;
+          continue;
+        }
+
+        const compareOptions = (a, b) => {
+          const scoreFor = (option) => {
+            if (scoreMode === 0) {
+              return [option.newTotal, option.newLegend, option.poolTotal, option.pullCount];
+            }
+            if (scoreMode === 1) {
+              return [option.newLegend, option.newTotal, option.poolLegend, option.poolTotal, option.pullCount];
+            }
+            if (scoreMode === 2) {
+              return [
+                option.newTotal / option.pullCount,
+                option.newTotal,
+                option.newLegend,
+                option.poolTotal,
+                option.pullCount,
+              ];
+            }
+            if (scoreMode === 3) {
+              return [option.poolTotal, option.poolLegend, option.newTotal, option.newLegend, option.pullCount];
+            }
+            if (scoreMode === 4) {
+              return [option.newTotal, option.poolTotal, option.newLegend, option.poolLegend, option.pullCount];
+            }
+            return [option.newLegend, option.poolTotal, option.newTotal, option.poolLegend, option.pullCount];
+          };
+          const sa = scoreFor(a);
+          const sb = scoreFor(b);
+          for (let i = 0; i < sa.length; i += 1) {
+            if (sa[i] !== sb[i]) return sb[i] - sa[i];
+          }
+          if (a.actionType !== b.actionType) {
+            const order = { eleven: 0, "step-up": 1, single: 2 };
+            return order[a.actionType] - order[b.actionType];
+          }
+          return a.eventKey.localeCompare(b.eventKey);
+        };
+
+        options.sort(compareOptions);
+        const chosen = options[0];
+        state = chosen.nextState;
+        steps.push(chosen.step);
+        pullsUsed += chosen.pullCount;
+        actionsInSegment += 1;
+
+        if (actionsInSegment >= maxActionsPerSegment) {
+          state.segmentIndex += 1;
+          actionsInSegment = 0;
+        }
+      }
+
+      const valid =
+        (state.requiredMask & allRequiredMask) === allRequiredMask;
+      if (!valid) return null;
+
+      const routeNode = steps.reduceRight(
+        (next, step) => ({ step, next }),
+        null
+      );
+
+      return {
+        finalState: state,
+        result: {
+          legendMask: state.legendMask,
+          uberMask: state.uberMask,
+          legendCount: state.legendCount,
+          uberCount: state.uberCount,
+          remainingDrawBudget: remainingDrawBudget(state),
+          remainingResources: {
+            rareTickets: state.rareTickets,
+            catFood: state.catFood,
+          },
+          pullsUsed,
+          catFoodSingles: state.catFoodSingles ?? 0,
+          elevenDraws: state.elevenDraws ?? 0,
+          routeNode,
+          routeLength: steps.length,
+          complete: true,
+          valid: true,
+        },
+      };
+    };
+
+    const startSegments = [...new Set([
+      0,
+      Math.floor((segments.length - 1) / 2),
+      segments.length - 1,
+    ])];
+    const policies = [
+      { scoreMode: 0, maxActions: Number.MAX_SAFE_INTEGER },
+      { scoreMode: 1, maxActions: Number.MAX_SAFE_INTEGER },
+      { scoreMode: 2, maxActions: Number.MAX_SAFE_INTEGER },
+      { scoreMode: 0, maxActions: 1 },
+      { scoreMode: 1, maxActions: 2 },
+      { scoreMode: 2, maxActions: 2 },
+    ];
+
+    for (const startSegment of startSegments) {
+      for (const policy of policies) {
+        heuristicRuns += 1;
+        const candidate = buildGreedyCandidate(
+          startSegment,
+          policy.scoreMode,
+          policy.maxActions
+        );
+        if (candidate && (
+          initialHeuristicResult === null ||
+          isBetter(candidate.result, initialHeuristicResult)
+        )) {
+          initialHeuristicResult = candidate.result;
+          initialHeuristicState = candidate.finalState;
+        }
+      }
+    }
+
+    // Beam searchは暫定解の発見だけに使う。各候補は実際の遷移を通った
+    // 実行可能ルートであり、beamから落ちた状態を厳密探索で枝刈りする用途には使わない。
+    const buildBeamCandidate = (beamWidth, scoreMode) => {
+      let beam = [{
+        state: { ...initialState, origin: { ...initialState.origin } },
+        steps: [],
+        pullsUsed: 0,
+      }];
+      let beamBest = null;
+      let beamBestState = null;
+      const maxDepth = 170;
+
+      const makeNodeResult = (node) => ({
+        legendMask: node.state.legendMask,
+        uberMask: node.state.uberMask,
+        legendCount: node.state.legendCount,
+        uberCount: node.state.uberCount,
+        remainingDrawBudget: remainingDrawBudget(node.state),
+        remainingResources: {
+          rareTickets: node.state.rareTickets,
+          catFood: node.state.catFood,
+        },
+        pullsUsed: node.pullsUsed,
+        catFoodSingles: node.state.catFoodSingles ?? 0,
+        elevenDraws: node.state.elevenDraws ?? 0,
+        routeNode: node.steps.reduceRight(
+          (next, step) => ({ step, next }),
+          null
+        ),
+        routeLength: node.state.routeLength,
+        complete: true,
+        valid: true,
+      });
+
+      const updateBeamBest = (node) => {
+        const candidate = makeNodeResult(node);
+        if (beamBest === null || isBetter(candidate, beamBest)) {
+          beamBest = candidate;
+          beamBestState = node.state;
+        }
+      };
+
+      const compareBeamNodes = (a, b) => {
+        const scoreNode = (node) => {
+          const state = node.state;
+          const total = state.legendCount + state.uberCount;
+          const drawBudget = remainingDrawUpperBound(state);
+          const potential = futurePotentialMasks[state.segmentIndex] ??
+            futurePotentialMasks[segments.length];
+          const newLegends = countSetBits(potential.legendMask & ~state.legendMask);
+          const newUbers = countSetBits(potential.uberMask & ~state.uberMask);
+          const upperTotal = total + Math.min(newLegends + newUbers, drawBudget);
+          const upperLegend = state.legendCount + Math.min(newLegends, drawBudget);
+          const remBudget = remainingDrawBudget(state);
+
+          if (scoreMode === 0) {
+            return [upperTotal, upperLegend, total, state.legendCount, -state.routeLength, remBudget];
+          }
+          if (scoreMode === 1) {
+            return [total, state.legendCount, upperTotal, upperLegend, -state.routeLength, remBudget];
+          }
+          return [upperLegend, upperTotal, state.legendCount, total, remBudget, -state.routeLength];
+        };
+
+        const sa = scoreNode(a);
+        const sb = scoreNode(b);
+        for (let i = 0; i < sa.length; i += 1) {
+          if (sa[i] !== sb[i]) return sb[i] - sa[i];
+        }
+        return 0;
+      };
+
+      for (let depth = 0; depth < maxDepth && beam.length > 0; depth += 1) {
+        const expanded = [];
+        const seen = new Set();
+
+        for (const node of beam) {
+          updateBeamBest(node);
+          const state = node.state;
+          const segment = segments[state.segmentIndex];
+          if (!segment) continue;
+
+          if (state.segmentIndex + 1 < segments.length) {
+            expanded.push({
+              state: { ...state, segmentIndex: state.segmentIndex + 1 },
+              steps: node.steps,
+              pullsUsed: node.pullsUsed,
+            });
+          }
+
+          for (const candidate of segment.events) {
+            const { eventKey, event } = candidate;
+            const actionTypes = [];
+            if (!event.step_up && state.rareTickets > 0) actionTypes.push("single");
+            if (!event.step_up && state.catFood >= CAT_FOOD_ELEVEN_COST) actionTypes.push("eleven");
+            if (event.step_up && state.catFood >= CAT_FOOD_STEP_UP_COST) actionTypes.push("step-up");
+            if (actionTypes.length === 0) continue;
+
+            const transitions = getTransitions(state, eventKey, actionTypes);
+            for (const actionType of actionTypes) {
+              const transition = transitions[actionType];
+              const collected = collectCharacters(
+                transition.draws, state.legendMask, state.uberMask,
+                state.legendCount, state.uberCount
+              );
+              const pullCount = actionType === "single"
+                ? 1
+                : actionType === "eleven"
+                  ? ELEVEN_PULL_COUNT
+                  : STEP_UP_PULL_COUNT;
+
+              const nextState = {
+                ...state,
+                routeLength: state.routeLength + 1,
+                nextRaritySeed: transition.nextRaritySeed,
+                lastCat: transition.nextLastCat,
+                origin: transition.nextOrigin,
+                rareTickets: actionType === "single"
+                  ? state.rareTickets - 1
+                  : state.rareTickets,
+                catFood: actionType === "eleven"
+                  ? state.catFood - CAT_FOOD_ELEVEN_COST
+                  : actionType === "step-up"
+                    ? state.catFood - CAT_FOOD_STEP_UP_COST
+                    : state.catFood,
+                elevenDraws: state.elevenDraws + (actionType === "eleven" ? 1 : 0),
+                ...collected,
+                requiredMask: collectRequiredMask(
+                  transition.draws, eventKey, state.requiredMask, state.origin
+                ),
+              };
+
+              const step = {
+                date: segment.startDate,
+                eventKey,
+                eventName: event.name ?? eventKey,
+                action: actionType === "single"
+                  ? "rare-ticket-single"
+                  : actionType === "eleven"
+                    ? "cat-food-11-draw"
+                    : "step-up",
+                actionLabel: actionType === "single"
+                  ? "レアチケット単発"
+                  : actionType === "eleven"
+                    ? event.guaranteed
+                      ? "ネコカン11連（確定枠あり）"
+                      : "ネコカン11連"
+                    : "ステップアップ（3→5→7連）",
+                pullCount,
+                origin: state.origin,
+                draws: transition.draws,
+              };
+
+              expanded.push({
+                state: nextState,
+                steps: [...node.steps, step],
+                pullsUsed: node.pullsUsed + pullCount,
+              });
+              heuristicTransitionsConsidered += 1;
+            }
+          }
+        }
+
+        if (expanded.length === 0) break;
+
+        const unique = [];
+        for (const node of expanded) {
+          const state = node.state;
+          const key = `${makeStateKey(state)}|${state.elevenDraws}|${state.routeLength}|${node.pullsUsed}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          unique.push(node);
+        }
+
+        unique.sort(compareBeamNodes);
+        beam = unique.slice(0, beamWidth);
+      }
+
+      if (beamBest) {
+        return { result: beamBest, finalState: beamBestState };
+      }
+      return null;
+    };
+
+    const beamCandidate = buildBeamCandidate(24, 0);
+    heuristicRuns += 1;
+    if (beamCandidate && (
+      initialHeuristicResult === null ||
+      isBetter(beamCandidate.result, initialHeuristicResult)
+    )) {
+      initialHeuristicResult = beamCandidate.result;
+      initialHeuristicState = beamCandidate.finalState;
+    }
+
+    if (initialHeuristicResult && initialHeuristicState) {
+      // 初期候補の生成中に到達した実状態をそのまま登録する。
+      // ルートを再シミュレーションする必要はなく、遷移と状態は同じ処理で構築済み。
+      updateGlobalIncumbent(initialHeuristicState, true);
+    }
+  } else {
+    // 必須セルがあるケースでも、厳密探索の前に実際の抽選遷移だけを使って
+    // 実行可能ルート候補を探す。Beamから外れた状態は厳密探索で一切枝刈りしない。
+    // これにより、必須セルありの高予算ケースで探索上限に達する前に
+    // 条件達成ルートを見つけ、search-incompleteと「不可能」を混同しない。
+    const requiredCellCount = (mask) =>
+      useBigIntMask ? countSetBits(mask) : countSetBits(BigInt(mask));
+    const isRequiredBitSet = (mask, bit) =>
+      useBigIntMask ? (mask & bit) !== 0n : (mask & bit) !== 0;
+
+    const eventKeysBySegment = segments.map((segment) =>
+      new Set(segment.events.map((candidate) => candidate.eventKey))
+    );
+
+    const requiredReadyScore = (state) => {
+      const availableKeys = eventKeysBySegment[state.segmentIndex];
+      if (!availableKeys) return 0;
+      let score = 0;
+      for (const info of requiredCellInfo) {
+        if (
+          !isRequiredBitSet(state.requiredMask, info.bit) &&
+          availableKeys.has(info.eventKey) &&
+          info.sequence === state.origin.sequence &&
+          (info.track === "A" ? 0 : 1) === state.origin.track
+        ) {
+          score += 1;
+        }
+      }
+      return score;
+    };
+
+    const compareRequiredBeamNodes = (left, right) => {
+      const leftState = left.state;
+      const rightState = right.state;
+      const leftCovered = requiredCellCount(leftState.requiredMask);
+      const rightCovered = requiredCellCount(rightState.requiredMask);
+      if (leftCovered !== rightCovered) return rightCovered - leftCovered;
+
+      const leftReady = requiredReadyScore(leftState);
+      const rightReady = requiredReadyScore(rightState);
+      if (leftReady !== rightReady) return rightReady - leftReady;
+
+      // 期限が近い必須セルを持つ状態を優先する。これは探索順の評価にだけ使う。
+      const urgency = (state) => {
+        let nearest = Number.POSITIVE_INFINITY;
+        for (const info of requiredCellInfo) {
+          if (!isRequiredBitSet(state.requiredMask, info.bit)) {
+            nearest = Math.min(nearest, info.lastSegmentIndex - state.segmentIndex);
+          }
+        }
+        return nearest;
+      };
+      const leftUrgency = urgency(leftState);
+      const rightUrgency = urgency(rightState);
+      if (leftUrgency !== rightUrgency) return leftUrgency - rightUrgency;
+
+      const leftUpper = remainingDrawUpperBound(leftState);
+      const rightUpper = remainingDrawUpperBound(rightState);
+      if (leftUpper !== rightUpper) return rightUpper - leftUpper;
+      return leftState.routeLength - rightState.routeLength;
+    };
+
+    const makeRequiredBeamResult = (node) => ({
+      legendMask: node.state.legendMask,
+      uberMask: node.state.uberMask,
+      legendCount: node.state.legendCount,
+      uberCount: node.state.uberCount,
+      remainingDrawBudget: remainingDrawBudget(node.state),
+      remainingResources: {
+        rareTickets: node.state.rareTickets,
+        catFood: node.state.catFood,
+      },
+      pullsUsed: node.pullsUsed,
+      catFoodSingles: node.state.catFoodSingles ?? 0,
+      elevenDraws: node.state.elevenDraws ?? 0,
+      routeNode: node.steps.reduceRight(
+        (next, step) => ({ step, next }),
+        null
+      ),
+      routeLength: node.state.routeLength,
+      complete: true,
+      valid: true,
+    });
+
+    let requiredBeam = [{
+      state: { ...initialState, origin: { ...initialState.origin } },
+      steps: [],
+      pullsUsed: 0,
+    }];
+
+    const requiredBeamWidth = 96;
+    const requiredBeamMaxDepth = Math.min(300, segments.length + 180);
+    let requiredBeamCandidate = null;
+
+    for (let depth = 0; depth < requiredBeamMaxDepth && requiredBeam.length > 0; depth += 1) {
+      const expanded = [];
+      const seen = new Set();
+
+      for (const node of requiredBeam) {
+        const state = node.state;
+        const currentMask = state.requiredMask;
+
+        if ((currentMask & allRequiredMask) === allRequiredMask) {
+          requiredBeamCandidate = node;
+          break;
+        }
+
+        if (hasUnreachableRequiredCell(state)) continue;
+
+        const segment = segments[state.segmentIndex];
+        if (!segment) continue;
+
+        if (state.segmentIndex + 1 < segments.length) {
+          expanded.push({
+            state: { ...state, segmentIndex: state.segmentIndex + 1 },
+            steps: node.steps,
+            pullsUsed: node.pullsUsed,
+          });
+        }
+
+        for (const candidate of segment.events) {
+          const { eventKey, event } = candidate;
+          const actionTypes = [];
+          if (!event.step_up && state.rareTickets > 0) actionTypes.push("single");
+          if (!event.step_up && state.catFood >= CAT_FOOD_ELEVEN_COST) actionTypes.push("eleven");
+          if (event.step_up && state.catFood >= CAT_FOOD_STEP_UP_COST) actionTypes.push("step-up");
+          if (actionTypes.length === 0) continue;
+
+          const transitions = getTransitions(state, eventKey, actionTypes);
+
+          for (const actionType of actionTypes) {
+            const transition = transitions[actionType];
+            const collected = collectCharacters(
+              transition.draws,
+              state.legendMask,
+              state.uberMask,
+              state.legendCount,
+              state.uberCount
+            );
+            const pullCount = actionType === "single"
+              ? 1
+              : actionType === "eleven"
+                ? ELEVEN_PULL_COUNT
+                : STEP_UP_PULL_COUNT;
+
+            const nextState = {
+              ...state,
+              routeLength: state.routeLength + 1,
+              nextRaritySeed: transition.nextRaritySeed,
+              lastCat: transition.nextLastCat,
+              origin: transition.nextOrigin,
+              rareTickets: actionType === "single"
+                ? state.rareTickets - 1
+                : state.rareTickets,
+              catFood: actionType === "eleven"
+                ? state.catFood - CAT_FOOD_ELEVEN_COST
+                : actionType === "step-up"
+                  ? state.catFood - CAT_FOOD_STEP_UP_COST
+                  : state.catFood,
+              elevenDraws: state.elevenDraws + (actionType === "eleven" ? 1 : 0),
+              ...collected,
+              requiredMask: collectRequiredMask(
+                transition.draws, eventKey, state.requiredMask, state.origin
+              ),
+            };
+
+            const step = {
+              date: segment.startDate,
+              eventKey,
+              eventName: event.name ?? eventKey,
+              action: actionType === "single"
+                ? "rare-ticket-single"
+                : actionType === "eleven"
+                  ? "cat-food-11-draw"
+                  : "step-up",
+              actionLabel: actionType === "single"
+                ? "レアチケット単発"
+                : actionType === "eleven"
+                  ? event.guaranteed
+                    ? "ネコカン11連（確定枠あり）"
+                    : "ネコカン11連"
+                  : "ステップアップ（3→5→7連）",
+              pullCount,
+              origin: { ...state.origin },
+              draws: transition.draws,
+            };
+
+            const nextNode = {
+              state: nextState,
+              steps: [...node.steps, step],
+              pullsUsed: node.pullsUsed + pullCount,
+            };
+            heuristicTransitionsConsidered += 1;
+
+            if ((nextState.requiredMask & allRequiredMask) === allRequiredMask) {
+              requiredBeamCandidate = nextNode;
+              break;
+            }
+
+            if (!hasUnreachableRequiredCell(nextState)) {
+              expanded.push(nextNode);
+            }
+          }
+          if (requiredBeamCandidate) break;
+        }
+        if (requiredBeamCandidate) break;
+      }
+
+      if (requiredBeamCandidate) break;
+      if (expanded.length === 0) break;
+
+      const unique = [];
+      for (const node of expanded) {
+        const state = node.state;
+        const key = `${makeStateKey(state)}|${state.elevenDraws}|${state.routeLength}|${node.pullsUsed}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        unique.push(node);
+      }
+
+      unique.sort(compareRequiredBeamNodes);
+      requiredBeam = unique.slice(0, requiredBeamWidth);
+    }
+
+    if (requiredBeamCandidate) {
+      initialHeuristicResult = makeRequiredBeamResult(requiredBeamCandidate);
+      initialHeuristicState = requiredBeamCandidate.state;
+      updateGlobalIncumbent(initialHeuristicState, true);
+    }
+  }
+
+  const best = solve(initialState, true);
 
   // 必須セルを通過するルートが見つからなかった場合。
   if (!best.valid) {
@@ -2328,7 +3193,15 @@ export function optimizeGachaRoute({
 
         statesVisited,
         statesPruned,
+        statesBoundPruned,
+        statesGlobalBoundPruned,
+        statesMemoized: memo.size,
+        memoHits,
         transitionsCached: transitionCache.size,
+        transitionCacheHits,
+        transitionSimulations,
+        transitionActionsBuilt,
+        requiredExpiryChecks,
 
         optimalityGuaranteed: false,
 
@@ -2345,7 +3218,15 @@ export function optimizeGachaRoute({
 
       statesVisited,
       statesPruned,
+      statesBoundPruned,
+      statesGlobalBoundPruned,
+      statesMemoized: memo.size,
+      memoHits,
       transitionsCached: transitionCache.size,
+      transitionCacheHits,
+      transitionSimulations,
+      transitionActionsBuilt,
+      requiredExpiryChecks,
 
       optimalityGuaranteed: true,
 
@@ -2469,7 +3350,16 @@ export function optimizeGachaRoute({
     memoHits,
     transitionsCached: transitionCache.size,
     transitionCacheHits,
+    transitionSimulations,
+    transitionActionsBuilt,
+    statesGlobalBoundPruned,
+    requiredExpiryChecks,
     timelineSegments: segments.length,
+    heuristicRuns,
+    heuristicTransitionsConsidered,
+    heuristicBestTotal: initialHeuristicResult
+      ? initialHeuristicResult.legendCount + initialHeuristicResult.uberCount
+      : null,
 
     requiredCellsCount: requiredCellInfo.length,
 
