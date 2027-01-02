@@ -1612,6 +1612,14 @@ function renderOptimizationResults(result) {
     return;
   }
 
+  if (result.status === "required-cells-conflict") {
+    const errorText = document.createElement("p");
+    errorText.textContent = result.message ??
+      "同じSeed位置に、異なるガチャの必須セルが指定されています。";
+    optimizationResults.appendChild(errorText);
+    return;
+  }
+
   // ----------------------------------------------
   // 探索上限に達して判定できなかった場合
   // ----------------------------------------------
@@ -1918,7 +1926,7 @@ async function optimizeRoute() {
       seed > 0xffffffff
     ) {
       throw new Error(
-        "Seedは1以上4294967295以下の整数にしてください。"
+        "Seedは0以上4294967295以下の整数にしてください。"
       );
     }
 
@@ -2122,6 +2130,11 @@ const result = await runOptimizationInWorker({
       optimizationMessage.textContent =
         autoAddedEventNotice +
         "指定したセルをすべて通るルートは見つかりませんでした。";
+
+    } else if (result.status === "required-cells-conflict") {
+      optimizationMessage.textContent =
+        autoAddedEventNotice +
+        (result.message ?? "同じSeed位置に、異なるガチャの必須セルが指定されています。");
 
     } else if (result.status === "search-incomplete") {
       optimizationMessage.textContent =
