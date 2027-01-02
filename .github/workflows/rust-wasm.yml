@@ -1,0 +1,54 @@
+name: Rust WASM verification
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "rust/optimizer-core/**"
+      - "verification/test-rust-wasm.mjs"
+      - "verification/benchmark-rust-wasm-memo.mjs"
+      - ".github/workflows/rust-wasm.yml"
+  pull_request:
+    paths:
+      - "rust/optimizer-core/**"
+      - "verification/test-rust-wasm.mjs"
+      - "verification/benchmark-rust-wasm-memo.mjs"
+      - ".github/workflows/rust-wasm.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native-tests:
+    name: Native Rust tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Rust unit tests
+        run: cargo test --locked --manifest-path rust/optimizer-core/Cargo.toml --release
+
+  wasm-runtime:
+    name: Build and execute WebAssembly
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Build Rust core for WebAssembly
+        run: cargo build --locked --manifest-path rust/optimizer-core/Cargo.toml --release --target wasm32-unknown-unknown
+      - name: Execute WebAssembly smoke tests in Node.js
+        run: node verification/test-rust-wasm.mjs
+      - name: Benchmark Rust WASM memo table against JavaScript string Map
+        run: node verification/benchmark-rust-wasm-memo.mjs
+      - name: Upload WebAssembly build
+        uses: actions/upload-artifact@v7
+        with:
+          name: optimizer-core-wasm
+          path: rust/optimizer-core/target/wasm32-unknown-unknown/release/optimizer_core.wasm
+          if-no-files-found: error
