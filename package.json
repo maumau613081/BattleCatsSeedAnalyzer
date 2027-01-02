@@ -6,7 +6,19 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "verify:required-cells": "node verification/required-cell-coordinate-regression.mjs",
+    "benchmark:optimizer": "node verification/benchmark-optimizer.mjs",
+    "verify:differential": "node verification/differential-optimizer-current.mjs",
+    "verify:screen-route": "node verification/validate-screen-route.mjs",
+    "verify:all": "npm run verify:popcount && npm run verify:required-cells && npm run verify:differential && npm run verify:screen-route",
+    "benchmark:compare-no-required": "node --expose-gc verification/compare-no-required.mjs",
+    "benchmark:compare-required": "node --expose-gc verification/compare-required-incumbent.mjs",
+    "benchmark:compare-state-allocation": "node --expose-gc verification/compare-state-allocation.mjs",
+    "verify:popcount": "node verification/test-popcount.mjs",
+    "benchmark:rust-wasm": "node verification/benchmark-rust-wasm-memo.mjs",
+    "verify:rust-wasm": "cargo test --locked --manifest-path rust/optimizer-core/Cargo.toml --release && cargo build --locked --manifest-path rust/optimizer-core/Cargo.toml --release --target wasm32-unknown-unknown && node verification/test-rust-wasm.mjs",
+    "benchmark:compare-popcount-fix": "node verification/compare-popcount-fix.mjs"
   },
   "devDependencies": {
     "@vitejs/devtools": "^0.9.2",
