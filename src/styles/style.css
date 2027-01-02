@@ -246,7 +246,7 @@ select[multiple] {
   color: white;
   font-size: 14px;
   white-space: normal;
-  overflow-wrap: anywhere;
+  line-break: anywhere;
   line-height: 1.5;
   overflow: hidden;
   display: flex;
